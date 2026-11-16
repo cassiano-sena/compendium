@@ -621,10 +621,11 @@ function renderCharacterModule() {
                         Jogador Responsável: <strong>${escapeHtmlText(activeOwnerShown)}</strong>${(typeof isStreamerModeEnabled === 'function' && isStreamerModeEnabled()) ? '' : ` (${escapeHtmlText(activeChar.ownerId)})`}
                     </div>
                 </div>
-                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;" data-export-hide="1">
                     ${testFilesDropdown}
                     <button type="button" class="btn-action-bar" onclick="document.getElementById('universal-sheet-import-input').click()">📥 Importar (.JSON / .PDF / .HTML)</button>
                     <button type="button" class="btn-action-bar" onclick="exportCharacterJson('${activeChar.id}')">📤 Exportar .JSON</button>
+                    ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('character') : ''}
                     <button type="button" class="btn-summon-card" onclick="sendCharacterToTabletop('${activeChar.id}')">🎲 Enviar ao Tabletop</button>
                     <button type="button" class="btn-action-bar" onclick="shortRestCharacter('${activeChar.id}')" title="Gasta 1 Dado de Vida e recarrega recursos de descanso curto">⛺ Descanso Curto</button>
                     <button type="button" class="btn-action-bar" onclick="longRestCharacter('${activeChar.id}')" title="Restaura PV, Dados de Vida, Magias e reduz 1 Exaustão">🌙 Descanso Longo</button>
@@ -904,15 +905,21 @@ function resolveMapDisplayName(mapPath) {
 
 function ensureTabletopExtendedState() {
     if (!tabletopState || typeof tabletopState !== 'object') return;
-    if (!Array.isArray(tabletopState.tokens)) tabletopState.tokens = [];
-    if (!Array.isArray(tabletopState.aoeTemplates)) tabletopState.aoeTemplates = [];
-    if (!Array.isArray(tabletopState.fogRegions)) tabletopState.fogRegions = [];
+    tabletopState.tokens = Array.isArray(tabletopState.tokens)
+        ? tabletopState.tokens.filter(t => t && typeof t === 'object').map((t, idx) => {
+            if (!t.id) t.id = 'tok-' + Date.now().toString(36) + '-' + idx;
+            if (typeof t.name !== 'string' || !t.name) t.name = 'Token';
+            return t;
+        })
+        : [];
+    tabletopState.aoeTemplates = Array.isArray(tabletopState.aoeTemplates) ? tabletopState.aoeTemplates.filter(a => a && typeof a === 'object') : [];
+    tabletopState.fogRegions = Array.isArray(tabletopState.fogRegions) ? tabletopState.fogRegions.filter(f => f && typeof f === 'object') : [];
     if (Array.isArray(tabletopState.fogRects) && tabletopState.fogRects.length > 0 && tabletopState.fogRegions.length === 0) {
-        tabletopState.fogRegions = tabletopState.fogRects.slice();
+        tabletopState.fogRegions = tabletopState.fogRects.filter(f => f && typeof f === 'object').slice();
     }
     tabletopState.fogRects = [];
-    if (!Array.isArray(tabletopState.textBoxes)) tabletopState.textBoxes = [];
-    if (!Array.isArray(tabletopState.drawings)) tabletopState.drawings = [];
+    tabletopState.textBoxes = Array.isArray(tabletopState.textBoxes) ? tabletopState.textBoxes.filter(tb => tb && typeof tb === 'object') : [];
+    tabletopState.drawings = Array.isArray(tabletopState.drawings) ? tabletopState.drawings.filter(dr => dr && typeof dr === 'object') : [];
     if (tabletopState.fogEnabled === undefined) tabletopState.fogEnabled = false;
     if (tabletopState.gridEnabled === undefined) tabletopState.gridEnabled = true;
     if (tabletopState.gridSize === undefined) tabletopState.gridSize = 56;
@@ -5410,8 +5417,8 @@ function renderTabletopModule() {
                     : (t.type === 'item' ? 'Item' : (showExact ? `${t.hpCurrent}/${t.hpMax}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
             const canDel = CompendioNetAdapter.canControlEntity(t.ownerId);
             return `
-                <li class="list-item ${isSel}" data-title="${escapeHtmlText(t.name.toLowerCase())}" onclick="selectTabletopToken('${t.id}')">
-                    <span>${icon} ${t.hiddenFromPlayers && isGm ? '🙈 ' : ''}${t.locked ? '🔒 ' : ''}${escapeHtmlText(t.name)}</span>
+                <li class="list-item ${isSel}" data-title="${escapeHtmlText(String(t.name || 'Token').toLowerCase())}" onclick="selectTabletopToken('${escapeHtmlText(t.id)}')">
+                    <span>${icon} ${t.hiddenFromPlayers && isGm ? '🙈 ' : ''}${t.locked ? '🔒 ' : ''}${escapeHtmlText(String(t.name || 'Token'))}</span>
                     <div class="list-item-right">
                         <span class="list-item-folder-badge" style="color:#8df596;">${statusText}</span>
                         ${isGm ? `<button type="button" class="btn-quick-del" style="color:${t.hiddenFromPlayers ? '#ffd54f' : '#9da3b8'};" onclick="event.stopPropagation(); toggleTabletopTokenVisibility('${t.id}')" title="${t.hiddenFromPlayers ? 'Mostrar token' : 'Ocultar token'}">${t.hiddenFromPlayers ? '🙈' : '👁️'}</button>` : ''}
@@ -5504,9 +5511,9 @@ function renderTabletopModule() {
     const initiativeHudHtml = typeof renderDynamicInitiativeTrackerHtml === 'function' ? renderDynamicInitiativeTrackerHtml() : '';
     const zoomPct = Math.round((window.tabletopCamera?.scale || 1) * 100);
 
-    const instancesList = Object.values(tabletopState.mapInstances || {}).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const instancesList = Object.values(tabletopState.mapInstances || {}).filter(inst => inst && typeof inst === 'object').sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const instanceOptions = instancesList.map(inst =>
-        `<option value="${escapeHtmlText(inst.id)}" ${inst.id === tabletopState.activeMapInstanceId ? 'selected' : ''}>🎬 ${escapeHtmlText(inst.name)}</option>`
+        `<option value="${escapeHtmlText(inst.id)}" ${inst.id === tabletopState.activeMapInstanceId ? 'selected' : ''}>🎬 ${escapeHtmlText(inst.name || 'Cena')}</option>`
     ).join('');
     const curFogSaved = Boolean(tabletopState.savedMapFogs?.[getTabletopMapFogKey(tabletopState.mapPath)]);
 
@@ -5693,6 +5700,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
         const activeTag = document.activeElement?.tagName;
         if (activeTag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) return;
         if (ev.key === 'Escape') {
+            window.ttActiveInteraction = null;
             clearMyPersistentRuler(true);
             if (Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
                 cancelFogPolygonDraft();
@@ -5716,6 +5724,14 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
                 ev.preventDefault();
                 removeFogRegion(window.selectedFogId, ev);
             }
+        }
+    });
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window._ttBlurRecoveryBound) {
+    window._ttBlurRecoveryBound = true;
+    window.addEventListener('blur', () => {
+        if (window.ttActiveInteraction) {
+            window.ttActiveInteraction = null;
         }
     });
 }

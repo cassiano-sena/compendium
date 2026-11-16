@@ -2508,6 +2508,7 @@
                         <button type="button" class="${tab === 'import' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioWildMagic.setTab('import')">📥 Importar</button>
                         <button type="button" class="${tab === 'library' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioWildMagic.setTab('library')">📚 Biblioteca (${totalEffects + totalSpells})</button>
                         <button type="button" class="${tab === 'history' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioWildMagic.setTab('history')">📜 Histórico</button>
+                        ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('wildmagic') : ''}
                     </div>
                 </div>
                 ${bodyHtml}

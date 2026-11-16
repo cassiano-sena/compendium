@@ -15,9 +15,17 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter.sse = null;
     CompendioNetAdapter.lastServerUpdatedAt = 0;
+    CompendioNetAdapter._lastServerRevision = 0;
     CompendioNetAdapter.pollTimer = null;
     CompendioNetAdapter._cursorLastSentAt = 0;
     CompendioNetAdapter._rulerLastSentAt = 0;
+    CompendioNetAdapter._writeQueue = Promise.resolve();
+    CompendioNetAdapter._inFlightNonEphemeralCount = 0;
+    CompendioNetAdapter._syncInFlight = false;
+    CompendioNetAdapter._syncQueuedAgain = false;
+    CompendioNetAdapter._lastHostLocalTabletopMutationAt = 0;
+    CompendioNetAdapter._sseRetryTimer = null;
+    CompendioNetAdapter._sseRetryDelayMs = 1500;
 
     const origInit = CompendioNetAdapter.init.bind(CompendioNetAdapter);
 
@@ -30,6 +38,16 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         this._lastHitDiceJson = '';
         this._seenPingIds = new Set();
         this._hasAppliedInitialSnapshot = false;
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && !this._visListenerBound) {
+            this._visListenerBound = true;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible' && tabletopState?.networkMode === 'lan-sse') {
+                    if ((!this.sse || this.sse.readyState === 2) && !window.roomGateBlockState && !window._waitingRoomActive) {
+                        this.connectRealtimeServer({ forceReconnect: true });
+                    }
+                }
+            });
+        }
 
         // Estende o listener do BroadcastChannel para Combate, Dados, Ping e Regras
         if (this.channel) {
@@ -68,7 +86,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         };
     };
 
-    CompendioNetAdapter._handleServerRejection = function(status, data) {
+    CompendioNetAdapter._handleServerRejection = function(status, data, opts = {}) {
         if (!data) return;
         if (data.approvalRequired || data.waiting) {
             window.entryApproved = false;
@@ -80,6 +98,8 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             return;
         }
         if (data.gmBlocked || data.accountRequired) {
+            // Nunca bloqueia o Host físico nem trava toda a UI por delta efêmero em transição de perfil
+            if (window.isHostClient === true || opts.isEphemeral) return;
             if (typeof activePlayerId !== 'undefined') activePlayerId = '';
             if (typeof document !== 'undefined' && document.body && window.isHostClient !== true) {
                 document.body.classList.add('remote-locked-preauth');
@@ -97,26 +117,49 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter.postSessionPayload = async function(extraBody) {
         if (!serverWritable) return null;
-        try {
-            const meta = this._getClientMeta();
-            const res = await fetch('/api/session', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(Object.assign(meta, extraBody))
-            });
-            const data = await res.json().catch(() => null);
-            if (!res.ok) {
-                this._handleServerRejection(res.status, data);
-                if (extraBody && extraBody.returnErrorObject) {
-                    return Object.assign({ ok: false, status: res.status }, data || {});
+        const deltaType = extraBody?.delta?.type;
+        const isEphemeral = Boolean(
+            deltaType && ['CURSOR_MOVE', 'RULER_UPDATE', 'RULER_CLEAR', 'CLIENT_EPHEMERAL_CLEAR', 'PRESENCE_UPDATE'].includes(deltaType)
+        );
+        const execPost = async () => {
+            try {
+                const meta = this._getClientMeta();
+                const res = await fetch('/api/session', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(Object.assign(meta, extraBody))
+                });
+                const data = await res.json().catch(() => null);
+                if (!res.ok) {
+                    this._handleServerRejection(res.status, data, { isEphemeral });
+                    if (extraBody && extraBody.returnErrorObject) {
+                        return Object.assign({ ok: false, status: res.status }, data || {});
+                    }
+                    return null;
                 }
+                if (data && data.updatedAt) this.lastServerUpdatedAt = Math.max(this.lastServerUpdatedAt || 0, Number(data.updatedAt) || 0);
+                if (data && typeof data.revision === 'number') this._lastServerRevision = Math.max(this._lastServerRevision || 0, data.revision);
+                return data;
+            } catch (e) {
                 return null;
             }
-            if (data && data.updatedAt) this.lastServerUpdatedAt = data.updatedAt;
-            return data;
-        } catch (e) {
-            return null;
+        };
+
+        if (isEphemeral) {
+            return await execPost();
         }
+
+        // Serializa escritas persistentes/estruturais em FIFO para eliminar condição de corrida entre múltiplos cliques/jogadores
+        if (extraBody && (extraBody.tabletop || (deltaType && /^(TOKEN_|SHAPE_|FOG_|TEXTBOX_|DRAWING_|TABLETOP_)/.test(deltaType))) && window.isHostClient === true) {
+            this._lastHostLocalTabletopMutationAt = Date.now();
+        }
+        this._inFlightNonEphemeralCount = (this._inFlightNonEphemeralCount || 0) + 1;
+        const prev = this._writeQueue || Promise.resolve();
+        const task = prev.catch(() => null).then(() => execPost()).finally(() => {
+            this._inFlightNonEphemeralCount = Math.max(0, (this._inFlightNonEphemeralCount || 1) - 1);
+        });
+        this._writeQueue = task.catch(() => null);
+        return await task;
     };
 
     CompendioNetAdapter.handleIncomingRealtimeMessage = function(msg) {
@@ -207,8 +250,14 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         }
     };
 
-    CompendioNetAdapter.applyServerSessionSnapshot = function(sess) {
+    CompendioNetAdapter.applyServerSessionSnapshot = function(sess, meta = {}) {
         if (!sess || typeof sess !== 'object') return;
+        if (!meta.fromInit && typeof sess.revision === 'number' && this._lastServerRevision > 0 && sess.revision < this._lastServerRevision) {
+            return;
+        }
+        if (typeof sess.revision === 'number') {
+            this._lastServerRevision = meta.fromInit ? sess.revision : Math.max(this._lastServerRevision || 0, sess.revision);
+        }
         const isFirstSnapshot = !this._hasAppliedInitialSnapshot;
         this._hasAppliedInitialSnapshot = true;
         this._seenPingIds = this._seenPingIds || new Set();
@@ -233,6 +282,12 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         const studioOpen = document.getElementById('studio-modal-backdrop')?.classList.contains('open');
         const roleBefore = typeof getActivePlayer === 'function' ? getActivePlayer()?.role : null;
 
+        // No Host, sincronizações disparadas por terceiros nunca devem regredir tabletop/players locais enquanto houver edição recente/em voo
+        const hostProtectAuthority = window.isHostClient === true &&
+            window.hasReceivedHostSessionSnapshot === true &&
+            meta.senderId && !['server', 'host-approval', 'host-scan'].includes(meta.senderId) &&
+            ((this._inFlightNonEphemeralCount || 0) > 0 || (Date.now() - (this._lastHostLocalTabletopMutationAt || 0) < 4000));
+
         let catalogChanged = false;
         let knowledgeChanged = false;
         let questsChanged = false;
@@ -242,7 +297,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             window.onlineRoomConfig = sess.roomConfig;
         }
         window.hasReceivedHostSessionSnapshot = true;
-        if (Array.isArray(sess.players) && (!window.isHostClient || sess.players.length > 0)) {
+        if (!hostProtectAuthority && Array.isArray(sess.players) && (!window.isHostClient || sess.players.length > 0)) {
             const localPinMap = new Map((playersData || []).map(p => [p.id, p.pin || '']));
             playersData = sess.players.map(p => {
                 const merged = (p.pin === undefined && window.isHostClient && localPinMap.has(p.id))
@@ -266,8 +321,11 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             charactersData = sess.characters;
             if (!isTyping && activeModule === 'character') renderCharacterModule();
         }
-        if (sess.tabletop && typeof sess.tabletop === 'object' && Array.isArray(sess.tabletop.tokens)) {
-            const inter = window.ttActiveInteraction;
+        if (!hostProtectAuthority && sess.tabletop && typeof sess.tabletop === 'object' && Array.isArray(sess.tabletop.tokens)) {
+            const rawInter = window.ttActiveInteraction;
+            if (rawInter && typeof rawInter === 'object' && !rawInter.at) rawInter.at = Date.now();
+            const inter = (rawInter && (!rawInter.at || Date.now() - rawInter.at < 20000)) ? rawInter : null;
+            if (rawInter && !inter) window.ttActiveInteraction = null;
             const prevLocalTokens = (tabletopState && Array.isArray(tabletopState.tokens)) ? tabletopState.tokens : [];
             const prevLocalShapes = (tabletopState && Array.isArray(tabletopState.aoeTemplates)) ? tabletopState.aoeTemplates : [];
             const prevLocalFog = (tabletopState && Array.isArray(tabletopState.fogRegions)) ? tabletopState.fogRegions : [];
@@ -513,6 +571,11 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
                 es.addEventListener('init', (ev) => {
                     try {
+                        this._sseRetryDelayMs = 1500;
+                        if (this._sseRetryTimer) {
+                            clearTimeout(this._sseRetryTimer);
+                            this._sseRetryTimer = null;
+                        }
                         const data = JSON.parse(ev.data);
                         if (typeof data.isHostClient === 'boolean') window.isHostClient = data.isHostClient;
                         window.entryApproved = data.isHostClient === true || data.entryApproved !== false;
@@ -528,11 +591,11 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                                 window.hasReceivedHostSessionSnapshot = true;
                                 this._hasAppliedInitialSnapshot = true;
                                 if (!hasHostLocalData) {
-                                    this.applyServerSessionSnapshot(data.session);
+                                    this.applyServerSessionSnapshot(data.session, { fromInit: true });
                                 }
                                 this.syncServerSession();
                             } else {
-                                this.applyServerSessionSnapshot(data.session);
+                                this.applyServerSessionSnapshot(data.session, { fromInit: true });
                             }
                         } else if (typeof ensureSafeInitialProfileForClient === 'function') {
                             ensureSafeInitialProfileForClient();
@@ -546,6 +609,25 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                         }
                     } catch (e) {}
                 });
+
+                es.onerror = () => {
+                    if (this.sse !== es) return;
+                    if (window.roomGateBlockState || window._waitingRoomActive) return;
+                    if (es.readyState === 2) {
+                        try { es.close(); } catch (e) {}
+                        this.sse = null;
+                        if (!this._sseRetryTimer) {
+                            const waitMs = Math.min(8000, this._sseRetryDelayMs || 1500);
+                            this._sseRetryDelayMs = Math.min(8000, Math.round(waitMs * 1.5));
+                            this._sseRetryTimer = setTimeout(() => {
+                                this._sseRetryTimer = null;
+                                if (!window.roomGateBlockState && !window._waitingRoomActive) {
+                                    this.connectRealtimeServer({ forceReconnect: true });
+                                }
+                            }, waitMs);
+                        }
+                    }
+                };
 
                 es.addEventListener('waiting_room_update', (ev) => {
                     try {
@@ -664,6 +746,9 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                 es.addEventListener('delta', (ev) => {
                     try {
                         const data = JSON.parse(ev.data);
+                        if (typeof data?.revision === 'number') {
+                            this._lastServerRevision = Math.max(this._lastServerRevision || 0, data.revision);
+                        }
                         if (!data || data.senderClientId === window.localClientId) return;
                         const d = data.delta;
                         if (!d) return;
@@ -675,7 +760,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                     try {
                         const data = JSON.parse(ev.data);
                         if (!data || data.senderClientId === window.localClientId) return;
-                        if (data.session) this.applyServerSessionSnapshot(data.session);
+                        if (data.session) this.applyServerSessionSnapshot(data.session, { senderId: data.senderId || '', senderClientId: data.senderClientId || '' });
                     } catch (e) {}
                 });
             } else {
@@ -732,7 +817,22 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter.applyIncomingDelta = function(d, data = {}) {
         if (!d || typeof d !== 'object') return;
-        const inter = window.ttActiveInteraction;
+        const rawInter = window.ttActiveInteraction;
+        if (rawInter && typeof rawInter === 'object' && !rawInter.at) rawInter.at = Date.now();
+        const inter = (rawInter && (!rawInter.at || Date.now() - rawInter.at < 20000)) ? rawInter : null;
+        if (rawInter && !inter) window.ttActiveInteraction = null;
+
+        if (d.type === 'CHARACTERS_SYNC' && Array.isArray(d.characters)) {
+            charactersData = d.characters;
+            if (typeof saveLocalPersistence === 'function' && window.isHostClient === true) {
+                saveLocalPersistence();
+            }
+            const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+            if (!isTyping && activeModule === 'character' && typeof renderCharacterModule === 'function') {
+                renderCharacterModule();
+            }
+            return;
+        }
 
         if (d.type === 'DICE_ROLL' && d.roll) {
             this.handleIncomingRealtimeMessage({ type: 'DICE_ROLL', senderId: data.senderId, roll: d.roll });
@@ -1161,36 +1261,66 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         return false;
     };
 
+    const _baseBroadcastTabletop = CompendioNetAdapter.broadcastTabletop ? CompendioNetAdapter.broadcastTabletop.bind(CompendioNetAdapter) : null;
+    CompendioNetAdapter.broadcastTabletop = function() {
+        if (window.isHostClient === true) this._lastHostLocalTabletopMutationAt = Date.now();
+        if (_baseBroadcastTabletop) return _baseBroadcastTabletop();
+        if (this.channel) this.channel.postMessage({ type: 'TABLETOP_SYNC', senderId: activePlayerId, state: tabletopState });
+        return this.syncServerSession();
+    };
+
     CompendioNetAdapter.syncServerSession = async function() {
-        const activeP = typeof getActivePlayer === 'function' ? getActivePlayer() : null;
-        if (window.isHostClient !== true) {
-            if (!window.hasReceivedHostSessionSnapshot) return;
-            if (!activeP || activeP.isUnauthenticated || !activeP.id || activeP.role === 'gm') return;
-            const ownChars = Array.isArray(charactersData) ? charactersData.filter(c => c && c.ownerId === activeP.id) : [];
-            await this.postSessionPayload({ characters: ownChars });
-            return;
+        if (this._syncInFlight) {
+            this._syncQueuedAgain = true;
+            return this._activeSyncPromise || null;
         }
-        const senderIsGm = (window.isHostClient === true) && activeP && activeP.role === 'gm';
-        const payload = {
-            players: playersData,
-            characters: charactersData,
-            tabletop: tabletopState,
-            combatCards,
-            combatTurn: window.combatTurnState,
-            diceLog: window.diceLogData,
-            rules: window.activeRulesConfig,
-            activeMods: window.installedMods
-        };
-        if (senderIsGm) {
-            payload.knowledge = entityKnowledge;
-            if (typeof compendioData !== 'undefined') payload.compendioData = compendioData;
-            if (typeof questsData !== 'undefined') payload.quests = questsData;
-            if (typeof hitDiceData !== 'undefined') payload.hitDice = hitDiceData;
-            if (typeof CompendioWildMagic !== 'undefined' && CompendioWildMagic.isAuthorized()) {
-                payload.wildMagic = CompendioWildMagic.exportStateForBackup();
-                this._lastWildMagicJson = JSON.stringify(payload.wildMagic);
+        const runSyncOnce = async () => {
+            const activeP = typeof getActivePlayer === 'function' ? getActivePlayer() : null;
+            if (window.isHostClient !== true) {
+                if (!window.hasReceivedHostSessionSnapshot) return;
+                if (!activeP || activeP.isUnauthenticated || !activeP.id || activeP.role === 'gm') return;
+                const ownChars = Array.isArray(charactersData) ? charactersData.filter(c => c && c.ownerId === activeP.id) : [];
+                await this.postSessionPayload({ characters: ownChars });
+                return;
             }
-        }
-        await this.postSessionPayload(payload);
+            const senderIsGm = (window.isHostClient === true) && activeP && activeP.role === 'gm';
+            const payload = {
+                players: playersData,
+                characters: charactersData,
+                tabletop: tabletopState,
+                combatCards,
+                combatTurn: window.combatTurnState,
+                diceLog: window.diceLogData,
+                rules: window.activeRulesConfig,
+                activeMods: window.installedMods
+            };
+            if (senderIsGm) {
+                payload.knowledge = entityKnowledge;
+                if (typeof compendioData !== 'undefined') payload.compendioData = compendioData;
+                if (typeof questsData !== 'undefined') payload.quests = questsData;
+                if (typeof hitDiceData !== 'undefined') payload.hitDice = hitDiceData;
+                if (typeof CompendioWildMagic !== 'undefined' && CompendioWildMagic.isAuthorized()) {
+                    payload.wildMagic = CompendioWildMagic.exportStateForBackup();
+                    this._lastWildMagicJson = JSON.stringify(payload.wildMagic);
+                }
+            }
+            await this.postSessionPayload(payload);
+        };
+
+        this._syncInFlight = true;
+        this._syncQueuedAgain = false;
+        this._activeSyncPromise = (async () => {
+            try {
+                await runSyncOnce();
+                while (this._syncQueuedAgain) {
+                    this._syncQueuedAgain = false;
+                    await runSyncOnce();
+                }
+            } finally {
+                this._syncInFlight = false;
+                this._activeSyncPromise = null;
+            }
+        })();
+        return await this._activeSyncPromise;
     };
 })();

@@ -334,10 +334,16 @@ function ensureSafeInitialProfileForClient() {
         }
         return;
     }
+    const _srvWritable = (typeof serverWritable !== 'undefined' && Boolean(serverWritable));
 
     // Segurança crítica: não-hosts nunca permanecem sem conta válida nem com conta de Mestre (gm-master / role=gm).
     const found = (playersData || []).find(p => p.id === activePlayerId) || null;
-    if (!found || found.role === 'gm' || found.id === 'gm-master') {
+    const isForbiddenGm = activePlayerId === 'gm-master' || (found && (found.role === 'gm' || found.id === 'gm-master'));
+    // Se já há um playerId não-GM aguardando o primeiro snapshot do Host, não limpa antes de receber playersData
+    if (!isForbiddenGm && activePlayerId && _srvWritable && !window.hasReceivedHostSessionSnapshot) {
+        return;
+    }
+    if (!found || isForbiddenGm) {
         activePlayerId = '';
         window._lastSyncedPresenceKey = '';
         if (typeof saveLocalPersistence === 'function') saveLocalPersistence();
@@ -345,7 +351,6 @@ function ensureSafeInitialProfileForClient() {
             document.body.classList.add('remote-locked-preauth');
         }
         renderPlayerIdentitySelector();
-        const _srvWritable = (typeof serverWritable !== 'undefined' && Boolean(serverWritable));
         const readyToPromptLogin = (!_srvWritable || window.hasReceivedHostSessionSnapshot === true) &&
             window.entryApproved !== false && !window.roomGateBlockState && !window._waitingRoomActive;
         if (readyToPromptLogin) {
@@ -466,7 +471,10 @@ function switchProfileImmediately(newPlayerId) {
     renderPlayerIdentitySelector();
 
     if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.sendPresenceUpdate) {
-        CompendioNetAdapter.sendPresenceUpdate();
+        const _srvWritable = (typeof serverWritable !== 'undefined' && Boolean(serverWritable));
+        if (window.isHostClient === true || !_srvWritable || window.hasReceivedHostSessionSnapshot) {
+            CompendioNetAdapter.sendPresenceUpdate();
+        }
     }
 
     if (activeModule === 'character') renderCharacterModule();

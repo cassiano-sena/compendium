@@ -1164,20 +1164,25 @@
                 if (replacedAll) window._compendioReplacedAll = true;
                 const isRemoteConnected = !IS_LOCAL_HOST_ORIGIN || (window.isHostClient === false);
                 if (isRemoteConnected) return;
-                const payload = Object.assign({}, compendioData);
-                if (replacedAll || window._compendioReplacedAll) payload.__replacedAll = true;
-                localStorage.setItem(STORAGE_KEY_DATA, JSON.stringify(payload));
-                localStorage.setItem(STORAGE_KEY_FILES, JSON.stringify(virtualFiles));
-                localStorage.setItem(STORAGE_KEY_KNOWLEDGE, JSON.stringify(entityKnowledge));
-                localStorage.setItem(STORAGE_KEY_CARDS, JSON.stringify(combatCards));
-                localStorage.setItem(STORAGE_KEY_QUESTS, JSON.stringify(questsData));
-                localStorage.setItem(STORAGE_KEY_HITDICE, JSON.stringify(hitDiceData));
                 localStorage.setItem(STORAGE_KEY_PLAYERS, JSON.stringify(playersData));
                 localStorage.setItem(STORAGE_KEY_ACTIVE_PLAYER, activePlayerId);
                 localStorage.setItem(STORAGE_KEY_CHARACTERS, JSON.stringify(charactersData));
                 localStorage.setItem(STORAGE_KEY_TABLETOP, JSON.stringify(tabletopState));
+                localStorage.setItem(STORAGE_KEY_CARDS, JSON.stringify(combatCards));
+                localStorage.setItem(STORAGE_KEY_KNOWLEDGE, JSON.stringify(entityKnowledge));
+                localStorage.setItem(STORAGE_KEY_QUESTS, JSON.stringify(questsData));
+                localStorage.setItem(STORAGE_KEY_HITDICE, JSON.stringify(hitDiceData));
+                localStorage.setItem(STORAGE_KEY_FILES, JSON.stringify(virtualFiles));
                 if (typeof CompendioWildMagic !== 'undefined' && isEffectiveGmUser()) {
                     CompendioWildMagic.saveLocalPersistence(false);
+                }
+                // Salva catálogo grande por último isolado para que cota de localStorage nunca impeça salvar tabletop/jogadores
+                try {
+                    const payload = Object.assign({}, compendioData);
+                    if (replacedAll || window._compendioReplacedAll) payload.__replacedAll = true;
+                    localStorage.setItem(STORAGE_KEY_DATA, JSON.stringify(payload));
+                } catch (quotaErr) {
+                    console.warn('Catálogo excedeu cota do localStorage (estado da mesa preservado):', quotaErr);
                 }
             } catch (e) {
                 console.warn('Cache local cheio ou indisponível:', e);
@@ -1214,6 +1219,8 @@
                             hitDiceData = [];
                             tabletopState.tokens = [];
                             if (!window.entryApproved) document.body.classList.add('remote-locked-preauth');
+                        } else if (!window.entryApproved) {
+                            document.body.classList.add('remote-locked-preauth');
                         }
                         if ((window.isHostClient || (window.entryApproved && window.hasReceivedHostSessionSnapshot)) && typeof ensureSafeInitialProfileForClient === 'function') {
                             ensureSafeInitialProfileForClient();
@@ -1876,6 +1883,7 @@
                     </div>
                     <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
                         ${isGm ? `<button type="button" class="btn-summon-card" onclick="currentCategory='curio'; openStudioModal();">＋ Nova Curiosidade / Lore</button>` : ''}
+                        ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('curio_rules') : ''}
                         <button type="button" class="btn-action-bar" onclick="openRulesAndModsModal('${window._curioRulesTab === 'mods' ? 'mods' : 'rules'}')">🛠️ Editor Completo de Regras &amp; Mods</button>
                     </div>
                 </div>
@@ -3181,15 +3189,16 @@
                 <div class="info-container">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:2px groove var(--border-color); padding-bottom:10px; margin-bottom:14px;">
                         <h2 class="info-title" style="margin:0; border:none; padding:0;">🎯 Gerenciador de Quests & Condições de Vitória</h2>
-                        <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                        <div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center;" data-export-hide="1">
                             <button type="button" class="btn-mini" onclick="setQuestFilter('ALL')">Todas (${questsData.length})</button>
                             <button type="button" class="btn-mini" onclick="setQuestFilter('Disponível')">Disponíveis</button>
                             <button type="button" class="btn-mini" onclick="setQuestFilter('Ativa')">Ativas</button>
                             <button type="button" class="btn-mini" onclick="setQuestFilter('Concluída')">Concluídas</button>
+                            ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('quests') : ''}
                         </div>
                     </div>
 
-                    <div class="form-section" style="margin-bottom:16px;">
+                    <div class="form-section" data-export-hide="1" style="margin-bottom:16px;">
                         <div class="form-grid">
                             <input type="text" id="q-new-title" class="form-control" placeholder="Título da Missão (ex: Eliminar o Guardião)">
                             <input type="text" id="q-new-loc" class="form-control" placeholder="Local / Zona (ex: Cripta Submersa)">
@@ -3301,9 +3310,12 @@
                 <div class="info-container">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:2px groove var(--border-color); padding-bottom:10px; margin-bottom:14px;">
                         <h2 class="info-title" style="margin:0; border:none; padding:0;">🎲 Controle de Dados de Vida & Descansos</h2>
-                        <button type="button" class="btn-summon-card" onclick="longRestAllHitDice()">⛺ Descanso Longo (+50% Dados de Vida)</button>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;" data-export-hide="1">
+                            ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('hitdice') : ''}
+                            <button type="button" class="btn-summon-card" onclick="longRestAllHitDice()">⛺ Descanso Longo (+50% Dados de Vida)</button>
+                        </div>
                     </div>
-                    <div class="form-grid-3" style="margin-bottom:16px;">
+                    <div class="form-grid-3" data-export-hide="1" style="margin-bottom:16px;">
                         <input type="text" id="hd-new-name" class="form-control" placeholder="Nome do Personagem">
                         <div style="display:flex; gap:6px;">
                             <select id="hd-new-die" class="form-control" style="flex:1;">
@@ -3836,6 +3848,14 @@
             CompendioNetAdapter.sendStudyRequest(`${category || currentCategory}:${key}`, title);
         }
 
+        window.getActiveCompendiumContext = function () {
+            if (!activeItemContext) return null;
+            return {
+                ...activeItemContext,
+                category: activeItemContext.category || currentCategory
+            };
+        };
+
         function exportActiveCompendiumEntryJson() {
             if (!activeItemContext) return;
             const { key, itemData, loadedJson, loadedText, loadedHtml, category } = activeItemContext;
@@ -3892,12 +3912,15 @@
             const safeGrp = String(gKey).replace(/'/g, "\\'");
             const safeKey = String(iKey).replace(/'/g, "\\'");
 
+            const canExportVisual = isGm || effLvl === 'studied' || (cat === 'maps' && effLvl !== 'hidden');
+
             return `
                 ${renderKnowledgeControlBarHtml(cat, iKey, activeItemContext.itemData?.title || iKey)}
                 <div class="entry-toolbar">
                     ${extraSummon}
-                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                         ${effLvl === 'studied' ? `<button type="button" class="btn-action-bar" onclick="exportActiveCompendiumEntryJson()" title="Exportar esta ficha em formato .JSON">📤 Exportar .JSON</button>` : ''}
+                        ${canExportVisual && typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('compendium') : ''}
                         ${isGm ? `
                             <button type="button" class="btn-summon-card" onclick="spawnCompendiumEntityToken('${safeCat}', '${safeGrp}', '${safeKey}')" title="Transformar esta Ficha em um Token posicionado no mapa Tabletop">🎲 Enviar ao Tabletop (Token)</button>
                             <button type="button" class="btn-action-bar" onclick="openStudioModal()">＋ Nova Página</button>
@@ -6816,6 +6839,7 @@
     <script src="js/varhen-loot.js"></script>
     <script src="js/session-tracker.js"></script>
     <script src="js/wild-magic.js"></script>
+    <script src="js/sheet-exporter.js"></script>
     <script src="js/combat-sync.js"></script>
     <script src="js/character-vtt.js"></script>
     <script src="js/compendium-import-sync.js"></script>

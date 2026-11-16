@@ -3782,3 +3782,101 @@ body.remote-locked-preauth #btn-expand-main-sidebar {
         grid-template-columns: 1fr;
     }
 }
+
+/* =========================================================
+   MENU DROPDOWN DE EXPORTAÇÃO DE FICHAS (PNG / SVG / HTML / PDF)
+   ========================================================= */
+.export-dropdown {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+}
+.export-dropdown-trigger {
+    white-space: nowrap;
+}
+.export-dropdown.open .export-dropdown-trigger {
+    border-color: var(--accent-gold);
+    color: var(--accent-gold-hover);
+    box-shadow: 0 0 0 1px rgba(216, 180, 103, 0.35);
+}
+.export-dropdown-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 224px;
+    background: #1a1b22;
+    border: 2px outset var(--border-bevel-light);
+    border-radius: 6px;
+    padding: 5px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72);
+    z-index: 1200;
+    display: none;
+    flex-direction: column;
+    gap: 3px;
+}
+.export-dropdown.align-left .export-dropdown-menu {
+    right: auto;
+    left: 0;
+}
+.export-dropdown.open .export-dropdown-menu {
+    display: flex;
+    animation: uiFadeSlideUp 0.14s ease-out;
+}
+.export-menu-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    text-align: left;
+    padding: 7px 10px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    color: #e2e4ec;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.export-menu-item small {
+    font-size: 10.5px;
+    font-weight: 400;
+    color: #9ba0b5;
+}
+.export-menu-item:hover,
+.export-menu-item:focus-visible {
+    background: #2b2e3b;
+    border-color: var(--accent-gold);
+    color: var(--accent-gold-hover);
+    outline: none;
+}
+.export-menu-item:hover small {
+    color: #d7c391;
+}
+@media (max-width: 640px) {
+    .export-dropdown-menu {
+        right: auto;
+        left: 0;
+        min-width: 205px;
+    }
+}
+@media print {
+    .sidebar,
+    .sub-sidebar,
+    .collapsed-sidebars-rail,
+    .entry-toolbar,
+    .knowledge-control-bar,
+    .export-dropdown,
+    [data-export-hide] {
+        display: none !important;
+    }
+    body,
+    .main-content,
+    #dynamic-display-area {
+        overflow: visible !important;
+        height: auto !important;
+        background: #ffffff !important;
+    }
+}

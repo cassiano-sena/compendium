@@ -121,6 +121,7 @@ function generateRoomCode() {
 let sessionState = {
     sessionId: 'local-session',
     hostInitialized: false,
+    revision: 1,
     players: [],
     characters: [],
     tabletop: null,
@@ -167,12 +168,28 @@ function loadDefaultDadosCompendium() {
     return null;
 }
 
+// Sala de espera completamente isolada + fila de aprovações do Host/Mestre (declarados antes de loadPersistedSession)
+const approvedDevices = new Map(); // deviceId -> { deviceId, ipHash, label, approvedAt }
+const admittedSessionDevices = new Map(); // deviceId -> { admittedAt }
+
+function bumpSessionRevision() {
+    sessionState.revision = (Number(sessionState.revision) || 0) + 1;
+    sessionState.updatedAt = Date.now();
+    return sessionState.revision;
+}
+
 function loadPersistedSession() {
     try {
         if (fs.existsSync(SESSION_STATE_FILE)) {
             const raw = fs.readFileSync(SESSION_STATE_FILE, 'utf8');
             const parsed = JSON.parse(raw);
             if (parsed && typeof parsed === 'object') {
+                if (Number(parsed.revision) > 0) sessionState.revision = Number(parsed.revision);
+                if (Array.isArray(parsed.approvedDevices)) {
+                    parsed.approvedDevices.forEach(rec => {
+                        if (rec && rec.deviceId) approvedDevices.set(String(rec.deviceId), rec);
+                    });
+                }
                 if (parsed.roomConfig && typeof parsed.roomConfig === 'object') {
                     Object.assign(sessionState.roomConfig, parsed.roomConfig);
                     if (!Array.isArray(sessionState.roomConfig.bannedEntries)) {
@@ -216,6 +233,8 @@ function schedulePersistSession() {
             const toSave = {
                 sessionId: sessionState.sessionId,
                 hostInitialized: Boolean(sessionState.hostInitialized),
+                revision: Number(sessionState.revision) || 1,
+                approvedDevices: Array.from(approvedDevices.values()),
                 roomConfig: sessionState.roomConfig,
                 players: sessionState.players,
                 characters: sessionState.characters,
@@ -231,7 +250,14 @@ function schedulePersistSession() {
                 wildMagic: sessionState.wildMagic,
                 updatedAt: sessionState.updatedAt
             };
-            fs.writeFileSync(SESSION_STATE_FILE, JSON.stringify(toSave, null, 2), 'utf8');
+            const jsonText = JSON.stringify(toSave, null, 2);
+            const tmpPath = SESSION_STATE_FILE + '.tmp';
+            try {
+                fs.writeFileSync(tmpPath, jsonText, 'utf8');
+                fs.renameSync(tmpPath, SESSION_STATE_FILE);
+            } catch (_renErr) {
+                fs.writeFileSync(SESSION_STATE_FILE, jsonText, 'utf8');
+            }
         } catch (e) {}
     }, 350);
 }
@@ -387,6 +413,7 @@ function sanitizeSessionForClient(isHost = false) {
     return {
         sessionId: sessionState.sessionId,
         hostInitialized: Boolean(sessionState.hostInitialized),
+        revision: Number(sessionState.revision) || 1,
         players: isHost
             ? sessionState.players
             : (sessionState.players || []).map(p => ({
@@ -425,8 +452,7 @@ const sseClients = new Map();
 const ephemeralCursors = new Map();
 const ephemeralRulers = new Map();
 
-// Sala de espera completamente isolada + fila de aprovações do Host/Mestre
-const approvedDevices = new Map(); // deviceId -> { deviceId, ipHash, label, approvedAt }
+// Sala de espera completamente isolada + fila de aprovações do Host/Mestre (approvedDevices declarado acima)
 const waitingRoomQueue = new Map(); // deviceId -> { id, deviceId, ipHash, clientId, requestedName, note, joinedAt, expiresAt, lastSeenAt, status, reason, resolvedAt }
 const waitingSseClients = new Map(); // deviceId -> Set<{ clientId, res }>
 const pendingApprovals = []; // [{ id, type, status, requestedByDeviceId, requestedByClientId, requestedByPlayerId, requestedByName, summary, payload, _rawPin, createdAt, resolvedAt, resolvedBy, reason }]
@@ -624,6 +650,7 @@ function approveWaitingDevice(targetDeviceId, resolvedBy = 'host') {
         approvedAt: now,
         approvedBy: resolvedBy
     });
+    admittedSessionDevices.set(devId, { admittedAt: now });
     if (existing) {
         existing.status = 'approved';
         existing.resolvedAt = now;
@@ -638,6 +665,7 @@ function approveWaitingDevice(targetDeviceId, resolvedBy = 'host') {
         waitingRoom: getSanitizedWaitingRoomList(now),
         updatedAt: now
     });
+    schedulePersistSession();
     return { ok: true, deviceId: devId };
 }
 
@@ -647,6 +675,7 @@ function rejectWaitingDevice(targetDeviceId, reason = '', resolvedBy = 'host') {
     const now = Date.now();
     const finalReason = reason || 'Entrada recusada pelo Host da sala.';
     approvedDevices.delete(devId);
+    admittedSessionDevices.delete(devId);
     const existing = waitingRoomQueue.get(devId);
     if (existing) {
         existing.status = 'rejected';
@@ -881,6 +910,7 @@ function getOnlinePlayersList() {
 function countConnectedUniqueDevices(excludeDeviceId = null) {
     const seen = new Set();
     for (const c of sseClients.values()) {
+        if (c.isHost) continue; // Host não consome vaga dos jogadores
         const key = c.deviceId || c.clientId;
         if (excludeDeviceId && key === excludeDeviceId) continue;
         seen.add(key);
@@ -968,6 +998,7 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
                 senderId,
                 senderClientId: excludeSenderClientId,
                 delta: outDelta,
+                revision: Number(sessionState.revision) || 1,
                 updatedAt: sessionState.updatedAt
             })}\n\n`;
             client.res.write(payload);
@@ -977,14 +1008,17 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
     }
 }
 
-function broadcastSessionSync(excludeSenderClientId = null, senderId = 'server') {
+function broadcastSessionSync(excludeSenderClientId = null, senderId = 'server', opts = {}) {
+    const hostOnly = Boolean(opts && opts.hostOnly);
     for (const [cid, client] of sseClients.entries()) {
         if (excludeSenderClientId && cid === excludeSenderClientId) continue;
+        if (hostOnly && !client.isHost) continue;
         try {
             const payload = `event: sync\ndata: ${JSON.stringify({
                 senderId,
                 senderClientId: excludeSenderClientId || null,
                 session: sanitizeSessionForClient(Boolean(client.isHost)),
+                revision: Number(sessionState.revision) || 1,
                 updatedAt: sessionState.updatedAt
             })}\n\n`;
             client.res.write(payload);
@@ -992,6 +1026,30 @@ function broadcastSessionSync(excludeSenderClientId = null, senderId = 'server')
             sseClients.delete(cid);
         }
     }
+}
+
+const sseKeepaliveTimer = setInterval(() => {
+    if (sseClients.size === 0) return;
+    let pruned = false;
+    for (const [cid, client] of sseClients.entries()) {
+        try {
+            client.res.write(': keepalive\n\n');
+        } catch (err) {
+            sseClients.delete(cid);
+            ephemeralCursors.delete(cid);
+            ephemeralRulers.delete(cid);
+            pruned = true;
+        }
+    }
+    if (pruned) {
+        broadcastSseEvent('presence', {
+            onlinePlayers: getOnlinePlayersList(),
+            updatedAt: Date.now()
+        });
+    }
+}, 20000);
+if (sseKeepaliveTimer && typeof sseKeepaliveTimer.unref === 'function') {
+    sseKeepaliveTimer.unref();
 }
 
 function closeClientWithEvent(client, eventType, dataObj) {
@@ -1784,7 +1842,10 @@ const server = http.createServer((req, res) => {
                     if (!resReject.ok) return sendJson(res, 400, resReject);
                 } else if (action === 'revoke_approval') {
                     const did = String(incoming.targetDeviceId || incoming.deviceId || '').trim();
-                    if (did) approvedDevices.delete(did);
+                    if (did) {
+                        approvedDevices.delete(did);
+                        admittedSessionDevices.delete(did);
+                    }
                 } else if (action === 'toggle_lock') {
                     rc.isLocked = incoming.locked !== undefined ? Boolean(incoming.locked) : !rc.isLocked;
                     broadcastSseEvent('room_update', {
@@ -1794,6 +1855,7 @@ const server = http.createServer((req, res) => {
                 } else if (action === 'close') {
                     rc.isOpen = false;
                     approvedDevices.clear();
+                    admittedSessionDevices.clear();
                     for (const [did] of waitingRoomQueue.entries()) {
                         notifyWaitingDevice(did, 'waiting_rejected', { status: 'rejected', reason: 'A sala online foi encerrada pelo Host.' }, true);
                     }
@@ -1817,11 +1879,17 @@ const server = http.createServer((req, res) => {
                     const targetCid = incoming.targetClientId;
                     const targetDid = incoming.targetDeviceId;
                     const reason = incoming.reason || 'Você foi desconectado da sala pelo Mestre.';
-                    if (targetDid) approvedDevices.delete(String(targetDid));
+                    if (targetDid) {
+                        approvedDevices.delete(String(targetDid));
+                        admittedSessionDevices.delete(String(targetDid));
+                    }
                     for (const client of Array.from(sseClients.values())) {
                         if (client.isHost) continue;
                         if ((targetCid && client.clientId === targetCid) || (targetDid && client.deviceId === targetDid)) {
-                            if (client.deviceId) approvedDevices.delete(String(client.deviceId));
+                            if (client.deviceId) {
+                                approvedDevices.delete(String(client.deviceId));
+                                admittedSessionDevices.delete(String(client.deviceId));
+                            }
                             closeClientWithEvent(client, 'kicked', { reason });
                         }
                     }
@@ -1854,6 +1922,7 @@ const server = http.createServer((req, res) => {
                     rc.bannedEntries.push(banRecord);
                     if (banRecord.deviceId) {
                         approvedDevices.delete(String(banRecord.deviceId));
+                        admittedSessionDevices.delete(String(banRecord.deviceId));
                         notifyWaitingDevice(banRecord.deviceId, 'waiting_rejected', { status: 'rejected', reason }, true);
                         waitingRoomQueue.delete(String(banRecord.deviceId));
                     }
@@ -1934,13 +2003,17 @@ const server = http.createServer((req, res) => {
             });
         }
 
-        if (sessionState.roomConfig.isLocked && !isHost && !isDeviceConnected(deviceId)) {
+        if (sessionState.roomConfig.isLocked && !isHost && !isDeviceConnected(deviceId) && !isDeviceApproved(deviceId) && !admittedSessionDevices.has(deviceId)) {
             return sendOneShotSseRejection('room_locked', { reason: 'A sala está trancada para novos jogadores no momento.' });
         }
 
         const currentDevices = countConnectedUniqueDevices(deviceId);
         if (!isHost && currentDevices >= (Number(sessionState.roomConfig.maxPlayers) || 8)) {
             return sendOneShotSseRejection('room_full', { reason: `A sala atingiu o limite máximo de ${sessionState.roomConfig.maxPlayers} jogadores.` });
+        }
+
+        if (!isHost && deviceId) {
+            admittedSessionDevices.set(String(deviceId), { admittedAt: Date.now() });
         }
 
         // Segurança crítica: não-hosts nunca podem entrar como Mestre (GM) ou usar gm-master
@@ -2261,15 +2334,28 @@ const server = http.createServer((req, res) => {
                 }
 
                 // Atualiza presença se o cliente informou identidade/cor/avatar
+                let presenceChanged = false;
                 if (senderClientId && sseClients.has(senderClientId)) {
                     const cl = sseClients.get(senderClientId);
-                    if (incoming.senderId) cl.playerId = isHost ? incoming.senderId : senderId;
-                    if (incoming.senderName) cl.playerName = incoming.senderName;
-                    if (incoming.senderRole) {
-                        cl.role = isHost ? incoming.senderRole : 'player';
+                    const nextPid = incoming.senderId ? (isHost ? incoming.senderId : senderId) : cl.playerId;
+                    const nextName = incoming.senderName || cl.playerName;
+                    const nextRole = incoming.senderRole ? (isHost ? incoming.senderRole : 'player') : cl.role;
+                    const nextColor = incoming.senderColor || cl.color;
+                    const nextAvatar = incoming.senderAvatar || cl.avatarEmoji;
+                    if (
+                        cl.playerId !== nextPid ||
+                        cl.playerName !== nextName ||
+                        cl.role !== nextRole ||
+                        cl.color !== nextColor ||
+                        cl.avatarEmoji !== nextAvatar
+                    ) {
+                        presenceChanged = true;
+                        cl.playerId = nextPid;
+                        cl.playerName = nextName;
+                        cl.role = nextRole;
+                        cl.color = nextColor;
+                        cl.avatarEmoji = nextAvatar;
                     }
-                    if (incoming.senderColor) cl.color = incoming.senderColor;
-                    if (incoming.senderAvatar) cl.avatarEmoji = incoming.senderAvatar;
                 }
 
                 const isEffectiveGm = isEffectiveGmSender(isHost, incoming);
@@ -2630,12 +2716,15 @@ const server = http.createServer((req, res) => {
                         return sendJson(res, 200, { ok: true, updatedAt: now });
                     }
                     if (isHost) sessionState.hostInitialized = true;
-                    sessionState.updatedAt = now;
-                    schedulePersistSession();
+                    bumpSessionRevision();
+                    if (d.type !== 'MAP_PING') {
+                        schedulePersistSession();
+                    }
                     broadcastDeltaEvent(d, senderId, senderClientId);
                     return sendJson(res, 200, {
                         ok: true,
                         updatedAt: sessionState.updatedAt,
+                        revision: sessionState.revision,
                         takenItem: d.takenItem || null,
                         takenGold: d.takenGold || 0,
                         collectedAmount: d.collectedAmount || 0,
@@ -2647,6 +2736,11 @@ const server = http.createServer((req, res) => {
 
                 // 2. Sincronização de estado de módulos
                 const isAuthorizedHostGm = isHost && incoming.senderRole !== 'player';
+                let touchedPlayers = false;
+                let touchedChars = false;
+                let touchedTabletop = false;
+                let touchedWildMagic = false;
+                let touchedOther = false;
                 if (Array.isArray(incoming.players)) {
                     if (!isHost) {
                         const stripPl = (arr) => (arr || []).map(p => ({
@@ -2668,9 +2762,11 @@ const server = http.createServer((req, res) => {
                             return p;
                         });
                         ensureDefaultPlayersIfEmpty();
+                        touchedPlayers = true;
                     }
                 }
                 if (Array.isArray(incoming.characters)) {
+                    touchedChars = true;
                     if (isEffectiveGm) {
                         sessionState.characters = incoming.characters;
                     } else {
@@ -2705,6 +2801,7 @@ const server = http.createServer((req, res) => {
                     }
                 }
                 if (isEffectiveGm && incoming.tabletop && typeof incoming.tabletop === 'object') {
+                    touchedTabletop = true;
                     sessionState.tabletop = incoming.tabletop;
                     if (sessionState.tabletop.snapToGrid !== undefined) {
                         sessionState.tabletop.gridSnap = Boolean(sessionState.tabletop.snapToGrid);
@@ -2713,32 +2810,49 @@ const server = http.createServer((req, res) => {
                     }
                 }
                 if (isAuthorizedHostGm) {
-                    if (incoming.knowledge && typeof incoming.knowledge === 'object') sessionState.knowledge = incoming.knowledge;
-                    if (incoming.compendioData && typeof incoming.compendioData === 'object') sessionState.compendioData = incoming.compendioData;
-                    if (Array.isArray(incoming.quests)) sessionState.quests = incoming.quests;
-                    if (Array.isArray(incoming.hitDice)) sessionState.hitDice = incoming.hitDice;
-                    if (incoming.rules && typeof incoming.rules === 'object') sessionState.rules = incoming.rules;
-                    if (Array.isArray(incoming.activeMods)) sessionState.activeMods = incoming.activeMods;
-                    if (incoming.wildMagic && typeof incoming.wildMagic === 'object') sessionState.wildMagic = incoming.wildMagic;
+                    if (incoming.knowledge && typeof incoming.knowledge === 'object') { sessionState.knowledge = incoming.knowledge; touchedOther = true; }
+                    if (incoming.compendioData && typeof incoming.compendioData === 'object') { sessionState.compendioData = incoming.compendioData; touchedOther = true; }
+                    if (Array.isArray(incoming.quests)) { sessionState.quests = incoming.quests; touchedOther = true; }
+                    if (Array.isArray(incoming.hitDice)) { sessionState.hitDice = incoming.hitDice; touchedOther = true; }
+                    if (incoming.rules && typeof incoming.rules === 'object') { sessionState.rules = incoming.rules; touchedOther = true; }
+                    if (Array.isArray(incoming.activeMods)) { sessionState.activeMods = incoming.activeMods; touchedOther = true; }
+                    if (incoming.wildMagic && typeof incoming.wildMagic === 'object') { sessionState.wildMagic = incoming.wildMagic; touchedWildMagic = true; }
                 }
                 if (isEffectiveGm) {
-                    if (Array.isArray(incoming.combatCards)) sessionState.combatCards = incoming.combatCards;
-                    if (incoming.combatTurn && typeof incoming.combatTurn === 'object') sessionState.combatTurn = incoming.combatTurn;
-                    if (Array.isArray(incoming.diceLog)) sessionState.diceLog = incoming.diceLog.slice(-80);
+                    if (Array.isArray(incoming.combatCards)) { sessionState.combatCards = incoming.combatCards; touchedOther = true; }
+                    if (incoming.combatTurn && typeof incoming.combatTurn === 'object') { sessionState.combatTurn = incoming.combatTurn; touchedOther = true; }
+                    if (Array.isArray(incoming.diceLog)) { sessionState.diceLog = incoming.diceLog.slice(-80); touchedOther = true; }
                 }
                 if (isHost) sessionState.hostInitialized = true;
-                sessionState.updatedAt = Date.now();
+                bumpSessionRevision();
                 schedulePersistSession();
 
-                broadcastSessionSync(senderClientId, senderId);
-                broadcastSseEvent('presence', {
-                    onlinePlayers: getOnlinePlayersList(),
-                    updatedAt: sessionState.updatedAt
-                });
+                const isCharsOnlyRemoteUpdate = !isEffectiveGm && touchedChars && !touchedPlayers && !touchedTabletop && !touchedOther && !touchedWildMagic;
+                const isWildMagicOnlyUpdate = isAuthorizedHostGm && touchedWildMagic && !touchedPlayers && !touchedChars && !touchedTabletop && !touchedOther;
+
+                if (isCharsOnlyRemoteUpdate) {
+                    broadcastDeltaEvent({
+                        type: 'CHARACTERS_SYNC',
+                        characters: sessionState.characters,
+                        revision: sessionState.revision
+                    }, senderId, senderClientId);
+                } else if (isWildMagicOnlyUpdate) {
+                    broadcastSessionSync(senderClientId, senderId, { hostOnly: true });
+                } else {
+                    broadcastSessionSync(senderClientId, senderId);
+                }
+
+                if (presenceChanged) {
+                    broadcastSseEvent('presence', {
+                        onlinePlayers: getOnlinePlayersList(),
+                        updatedAt: sessionState.updatedAt
+                    });
+                }
 
                 return sendJson(res, 200, {
                     ok: true,
                     updatedAt: sessionState.updatedAt,
+                    revision: sessionState.revision,
                     hostInitialized: Boolean(sessionState.hostInitialized)
                 });
             } catch (err) {
