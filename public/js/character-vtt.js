@@ -37,6 +37,12 @@ window.ttDrawerSearch = window.ttDrawerSearch || '';
 window.tabletopCursorShareEnabled = (typeof localStorage !== 'undefined' && localStorage.getItem('compendio_tt_cursor_share') === '0') ? false : true;
 window.tabletopCamera = window.tabletopCamera || { x: 40, y: 30, scale: 1, initialized: false, stageWidth: 1600, stageHeight: 1000 };
 window._ttMapDimensionsCache = window._ttMapDimensionsCache || {};
+window.ttMapCrispMode = window.ttMapCrispMode || ((typeof localStorage !== 'undefined' && localStorage.getItem('compendio_tt_map_quality')) || 'auto'); // 'auto' | 'hd' | 'sharp' | 'pixel'
+window.ttTokenLabelMode = window.ttTokenLabelMode || ((typeof localStorage !== 'undefined' && localStorage.getItem('compendio_tt_label_mode')) || 'compact'); // 'compact' | 'hover' | 'full'
+window.ttFogLockedForEdit = Boolean(window.ttFogLockedForEdit);
+window.ttTokenFocusOrder = window.ttTokenFocusOrder || {};
+window._ttTokenFocusSeq = window._ttTokenFocusSeq || 1;
+window.pendingTokenPlacement = window.pendingTokenPlacement || null;
 
 function _isVttEffectiveGm(playerObj = null) {
     if (typeof isEffectiveGmUser === 'function') return isEffectiveGmUser(playerObj);
@@ -89,6 +95,9 @@ function ensureCharacterExtendedFields(c) {
     }
     if (!Array.isArray(c.linkedItems)) {
         c.linkedItems = [];
+    }
+    if (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.ensureCharacterMediaFields) {
+        CompendioCharMedia.ensureCharacterMediaFields(c);
     }
     return c;
 }
@@ -427,9 +436,12 @@ function renderCharacterModule() {
                 ? `<span class="list-item-folder-badge" style="color:#8df596;">${c.hpCurrent}/${c.hpMax} PV</span>`
                 : `<span class="list-item-folder-badge" style="color:#f2cf83;">${describeQualitativeHealth(c.hpCurrent, c.hpMax, 'pc')}</span>`;
             const ownerClr = typeof getPlayerColor === 'function' ? getPlayerColor(c.ownerId) : '#d8b467';
+            const avatarThumb = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml)
+                ? CompendioCharMedia.renderCharacterAvatarThumbHtml(c, 22, isMine ? '🛡️' : '👁️')
+                : (isMine ? '🛡️' : '👁️');
             return `
                 <li class="list-item ${isAct}" data-title="${escapeHtmlText(c.name.toLowerCase())}" onclick="selectCharacter('${c.id}')">
-                    <span>${isMine ? '🛡️' : '👁️'} ${escapeHtmlText(c.name)}</span>
+                    <span style="display:inline-flex; align-items:center; gap:6px; min-width:0;">${avatarThumb} <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtmlText(c.name)}</span></span>
                     <div class="list-item-right">
                         <span class="list-item-folder-badge" style="border-left:3px solid ${escapeHtmlText(ownerClr)};">${escapeHtmlText(getOwnerShown(c))}</span>
                         ${statusBadge}
@@ -474,21 +486,31 @@ function renderCharacterModule() {
     const activeOwnerShown = getOwnerShown(activeChar);
 
     if (!canAccessFullCharacterSheet(activeChar)) {
+        const publicIconHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml)
+            ? CompendioCharMedia.renderCharacterAvatarThumbHtml(activeChar, 42, '👁️')
+            : '';
+        const publicShowcaseHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderShowcase)
+            ? CompendioCharMedia.renderShowcase(activeChar, false)
+            : '';
         displayArea.innerHTML = `
             <div class="info-container" style="max-width:720px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:2px groove var(--border-color); padding-bottom:10px; margin-bottom:14px;">
-                    <div>
-                        <h2 class="info-title" style="margin:0; border:none; padding:0;">👁️ ${escapeHtmlText(activeChar.name)} (Visão Pública de Grupo)</h2>
-                        <div style="font-size:12px; color:#a0a4b8; margin-top:4px;">
-                            Personagem controlado por: <strong>${escapeHtmlText(activeOwnerShown)}</strong>
+                    <div class="char-hero-title-wrap">
+                        ${publicIconHtml}
+                        <div>
+                            <h2 class="info-title" style="margin:0; border:none; padding:0;">${publicIconHtml ? '' : '👁️ '}${escapeHtmlText(activeChar.name)} (Visão Pública de Grupo)</h2>
+                            <div style="font-size:12px; color:#a0a4b8; margin-top:4px;">
+                                Personagem controlado por: <strong>${escapeHtmlText(activeOwnerShown)}</strong>
+                            </div>
                         </div>
                     </div>
-                    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;" data-export-hide="1">
                         <button type="button" class="btn-summon-card" onclick="if(typeof openNewCharacterChoiceModal==='function'){openNewCharacterChoiceModal();}else{createNewCharacterForActivePlayer();}">＋ Criar Meu Personagem</button>
                         <button type="button" class="btn-action-bar" onclick="document.getElementById('universal-sheet-import-input').click()">📥 Importar (.JSON / .PDF / .HTML)</button>
                         ${testFilesDropdown}
                     </div>
                 </div>
+                ${publicShowcaseHtml}
                 <div class="form-section">
                     <p style="font-size:14px; margin:6px 0;"><strong>Raça / Origem:</strong> ${escapeHtmlText(activeChar.race || 'Desconhecido')}</p>
                     <p style="font-size:14px; margin:6px 0;"><strong>Classe / Arquétipo:</strong> ${escapeHtmlText(activeChar.classLevel || 'Aventureiro')}</p>
@@ -612,13 +634,23 @@ function renderCharacterModule() {
         ? CompendioRules.describeExhaustion(activeChar.exhaustion)
         : '';
 
+    const heroIconHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml)
+        ? `<button type="button" class="char-hero-icon-btn" onclick="CompendioCharMedia.openStudio('${activeChar.id}', 'icon')" title="Personalizar Splash Art, Ícone e Token">${CompendioCharMedia.renderCharacterAvatarThumbHtml(activeChar, 46, '🛡️')}</button>`
+        : '';
+    const charMediaShowcaseHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderShowcase)
+        ? CompendioCharMedia.renderShowcase(activeChar, true)
+        : '';
+
     displayArea.innerHTML = `
         <div class="info-container" style="max-width:980px;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:2px groove var(--border-color); padding-bottom:10px; margin-bottom:14px;">
-                <div>
-                    <h2 class="info-title" style="margin:0; border:none; padding:0;">🛡️ ${escapeHtmlText(activeChar.name)}</h2>
-                    <div style="font-size:11px; color:#a0a4b8; margin-top:2px;">
-                        Jogador Responsável: <strong>${escapeHtmlText(activeOwnerShown)}</strong>${(typeof isStreamerModeEnabled === 'function' && isStreamerModeEnabled()) ? '' : ` (${escapeHtmlText(activeChar.ownerId)})`}
+                <div class="char-hero-title-wrap">
+                    ${heroIconHtml}
+                    <div>
+                        <h2 class="info-title" style="margin:0; border:none; padding:0;">${heroIconHtml ? '' : '🛡️ '}${escapeHtmlText(activeChar.name)}</h2>
+                        <div style="font-size:11px; color:#a0a4b8; margin-top:2px;">
+                            Jogador Responsável: <strong>${escapeHtmlText(activeOwnerShown)}</strong>${(typeof isStreamerModeEnabled === 'function' && isStreamerModeEnabled()) ? '' : ` (${escapeHtmlText(activeChar.ownerId)})`}
+                        </div>
                     </div>
                 </div>
                 <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;" data-export-hide="1">
@@ -626,7 +658,8 @@ function renderCharacterModule() {
                     <button type="button" class="btn-action-bar" onclick="document.getElementById('universal-sheet-import-input').click()">📥 Importar (.JSON / .PDF / .HTML)</button>
                     <button type="button" class="btn-action-bar" onclick="exportCharacterJson('${activeChar.id}')">📤 Exportar .JSON</button>
                     ${typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('character') : ''}
-                    <button type="button" class="btn-summon-card" onclick="sendCharacterToTabletop('${activeChar.id}')">🎲 Enviar ao Tabletop</button>
+                    ${typeof CompendioCharMedia !== 'undefined' ? `<button type="button" class="btn-action-bar" onclick="CompendioCharMedia.openStudio('${activeChar.id}', 'splash')" title="Importar e ajustar Splash Art, Ícone e Token personalizado">🎨 Aparência</button>` : ''}
+                    <button type="button" class="btn-summon-card" onclick="sendCharacterToTabletop('${activeChar.id}', { placeInteractive: true })">🎲 Enviar ao Tabletop</button>
                     <button type="button" class="btn-action-bar" onclick="shortRestCharacter('${activeChar.id}')" title="Gasta 1 Dado de Vida e recarrega recursos de descanso curto">⛺ Descanso Curto</button>
                     <button type="button" class="btn-action-bar" onclick="longRestCharacter('${activeChar.id}')" title="Restaura PV, Dados de Vida, Magias e reduz 1 Exaustão">🌙 Descanso Longo</button>
                     <button type="button" class="btn-action-bar danger" onclick="deleteCharacter('${activeChar.id}')">🗑️ Excluir</button>
@@ -635,6 +668,8 @@ function renderCharacterModule() {
 
             <!-- Banner de Sistema Alternativo / Mod Ativo -->
             ${modBannerText ? `<div style="background:rgba(147,96,216,0.16); border:1px solid #9360d8; color:#e5cffc; border-radius:6px; padding:7px 12px; margin-bottom:12px; font-size:12px; font-weight:600;">🧩 ${escapeHtmlText(modBannerText)}</div>` : ''}
+
+            ${charMediaShowcaseHtml}
 
             <!-- Dados Básicos -->
             <div class="form-section">
@@ -1003,7 +1038,8 @@ function applyTabletopCameraTransform() {
     const stage = document.getElementById('tabletop-stage');
     if (stage) {
         const cam = window.tabletopCamera || { x: 0, y: 0, scale: 1 };
-        stage.style.transform = `translate3d(${Math.round(cam.x)}px, ${Math.round(cam.y)}px, 0) scale(${cam.scale})`;
+        // Evita translate3d + will-change para o navegador re-rasterizar vetores, textos e mapas com nitidez no zoom
+        stage.style.transform = `translate(${Math.round(cam.x)}px, ${Math.round(cam.y)}px) scale(${cam.scale})`;
     }
     const pctEl = document.getElementById('tt-gmaps-zoom-pct');
     if (pctEl && window.tabletopCamera) {
@@ -1032,8 +1068,11 @@ function centerTabletopCameraOnWorld(wx, wy) {
 
 function centerTabletopCameraReset() {
     const { w, h } = getTabletopStageDimensions();
-    if (window.selectedTabletopTokenId && Array.isArray(tabletopState?.tokens)) {
-        const tok = tabletopState.tokens.find(t => t.id === selectedTabletopTokenId);
+    const selId = (typeof selectedTabletopTokenId !== 'undefined' && selectedTabletopTokenId)
+        ? selectedTabletopTokenId
+        : window.selectedTabletopTokenId;
+    if (selId && Array.isArray(tabletopState?.tokens)) {
+        const tok = tabletopState.tokens.find(t => t.id === selId);
         if (tok) {
             const { gx } = getTabletopGridMetrics();
             const span = (Number(tok.sizeSquares) || 1) * gx;
@@ -1044,7 +1083,7 @@ function centerTabletopCameraReset() {
     const vp = document.getElementById('tabletop-viewport');
     const vw = vp?.clientWidth || 960;
     const vh = vp?.clientHeight || 620;
-    window.tabletopCamera.scale = Math.max(0.35, Math.min(1.0, Math.min((vw - 40) / w, (vh - 40) / h)));
+    window.tabletopCamera.scale = Math.max(0.25, Math.min(1.0, Math.min((vw - 40) / w, (vh - 40) / h)));
     tabletopState.zoom = Math.round(window.tabletopCamera.scale * 100);
     centerTabletopCameraOnWorld(w / 2, h / 2);
 }
@@ -1077,7 +1116,7 @@ function clientToWorldCoords(clientX, clientY) {
 function zoomTabletop(factor, reset = false, anchorClientX = null, anchorClientY = null) {
     const cam = window.tabletopCamera || { x: 0, y: 0, scale: 1, initialized: true };
     const oldScale = cam.scale || 1;
-    const nextScale = reset ? 1 : Math.max(0.3, Math.min(3.0, Math.round(oldScale * factor * 100) / 100));
+    const nextScale = reset ? 1 : Math.max(0.25, Math.min(4.0, Math.round(oldScale * factor * 100) / 100));
     const vp = document.getElementById('tabletop-viewport');
     if (vp) {
         const rect = vp.getBoundingClientRect();
@@ -1102,42 +1141,197 @@ function onTabletopViewportWheel(e) {
     zoomTabletop(dir, false, e.clientX, e.clientY);
 }
 
+function _isSvgMapSource(mapSrc) {
+    const s = String(mapSrc || '').trim();
+    return /\.svg(?:[?#]|$)/i.test(s) || /^data:image\/svg\+xml/i.test(s);
+}
+
+function computeProportionalMapStageDims(natW, natH, isSvg = false) {
+    const w0 = Math.max(1, Number(natW) || 1600);
+    const h0 = Math.max(1, Number(natH) || 1000);
+    const maxNatural = Math.max(w0, h0);
+    const MAX_SPAN = 4096;
+    const MIN_SPAN = 1400;
+    let ratio = 1;
+    if (maxNatural > MAX_SPAN) {
+        ratio = MAX_SPAN / maxNatural;
+    } else if (maxNatural < MIN_SPAN || (isSvg && maxNatural < 1800)) {
+        const targetFloor = isSvg ? 1800 : MIN_SPAN;
+        ratio = targetFloor / maxNatural;
+    }
+    return {
+        w: Math.max(640, Math.round(w0 * ratio)),
+        h: Math.max(480, Math.round(h0 * ratio)),
+        natW: w0,
+        natH: h0,
+        isSvg: Boolean(isSvg)
+    };
+}
+
+function resolveMapCrispCssClass(mapSrc, meta = null) {
+    const mode = window.ttMapCrispMode || 'auto';
+    if (mode === 'hd') return '';
+    if (mode === 'pixel') return 'map-crisp-pixel';
+    if (mode === 'sharp') return 'map-crisp-sharp';
+    const info = meta || (mapSrc ? window._ttMapDimensionsCache[mapSrc] : null);
+    if (!info || info.isSvg) return '';
+    return Math.max(info.natW || 0, info.natH || 0) < 1200 ? 'map-crisp-sharp' : '';
+}
+
+function cycleTabletopMapQuality() {
+    const order = ['auto', 'sharp', 'pixel', 'hd'];
+    const cur = window.ttMapCrispMode || 'auto';
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    window.ttMapCrispMode = next;
+    try { localStorage.setItem('compendio_tt_map_quality', next); } catch (e) {}
+    const labels = { auto: 'Auto', sharp: 'Nítido', pixel: 'Pixel/Crisp', hd: 'Suave HD' };
+    const imgEl = document.getElementById('tt-stage-map-img');
+    if (imgEl) {
+        const src = imgEl.getAttribute('src') || '';
+        const cls = resolveMapCrispCssClass(src);
+        imgEl.className = `tt-stage-map-img ${cls}`.trim();
+    }
+    const btn = document.getElementById('tt-btn-map-quality');
+    if (btn) btn.textContent = `🖼️ ${labels[next]}`;
+    showToast(`🖼️ Qualidade de renderização do mapa: ${labels[next]}`);
+}
+
+function setTabletopTokenLabelMode(nextMode = null) {
+    const order = ['compact', 'hover', 'full'];
+    const cur = window.ttTokenLabelMode || 'compact';
+    const next = (nextMode && order.includes(nextMode)) ? nextMode : order[(order.indexOf(cur) + 1) % order.length];
+    window.ttTokenLabelMode = next;
+    try { localStorage.setItem('compendio_tt_label_mode', next); } catch (e) {}
+    const stage = document.getElementById('tabletop-stage');
+    if (stage) {
+        stage.classList.remove('tt-labels-compact', 'tt-labels-hover', 'tt-labels-full');
+        stage.classList.add(`tt-labels-${next}`);
+    }
+    const labels = { compact: 'Compacto', hover: 'Só Hover', full: 'Completo' };
+    const btn = document.getElementById('tt-btn-label-mode');
+    if (btn) btn.textContent = `🏷️ ${labels[next]}`;
+    showToast(`🏷️ Rótulos de tokens: ${labels[next]}`);
+}
+
+function toggleTabletopFogLock(forceVal = null) {
+    if (!_isVttEffectiveGm()) return;
+    window.ttFogLockedForEdit = forceVal === null ? !window.ttFogLockedForEdit : Boolean(forceVal);
+    if (window.ttFogLockedForEdit) {
+        window.selectedFogId = null;
+        window.selectedFogVertexIdx = null;
+    }
+    const stage = document.getElementById('tabletop-stage');
+    if (stage) stage.classList.toggle('tt-fog-locked', Boolean(window.ttFogLockedForEdit));
+    updateTabletopSelectionUI();
+    renderTabletopModule();
+    showToast(window.ttFogLockedForEdit
+        ? '🔒 Cliques na Névoa travados — mova tokens e mapa livremente sem esbarrar na névoa!'
+        : '🔓 Névoa desbloqueada para seleção/edição direta.');
+}
+
 function syncTabletopStageDimensionsForMap(mapSrc) {
     if (!mapSrc) return;
+    const isSvg = _isSvgMapSource(mapSrc);
     const cached = window._ttMapDimensionsCache[mapSrc];
-    const applyDims = (natW, natH) => {
+    const applyNatDims = (natW, natH) => {
         if (!natW || !natH) return;
-        const maxSpan = 2200;
-        const ratio = Math.min(1, maxSpan / Math.max(natW, natH));
-        const w = Math.max(900, Math.round(natW * ratio));
-        const h = Math.max(600, Math.round(natH * ratio));
-        window._ttMapDimensionsCache[mapSrc] = { w, h };
-        window.tabletopCamera.stageWidth = w;
-        window.tabletopCamera.stageHeight = h;
+        window._ttMapDimensionsCache[mapSrc] = { natW, natH, isSvg };
+        const sized = computeProportionalMapStageDims(natW, natH, isSvg);
+        const prevW = window.tabletopCamera.stageWidth;
+        const prevH = window.tabletopCamera.stageHeight;
+        window.tabletopCamera.stageWidth = sized.w;
+        window.tabletopCamera.stageHeight = sized.h;
         if (tabletopState) {
-            tabletopState.stageWidth = w;
-            tabletopState.stageHeight = h;
+            tabletopState.stageWidth = sized.w;
+            tabletopState.stageHeight = sized.h;
         }
         const stage = document.getElementById('tabletop-stage');
         if (stage) {
-            stage.style.width = `${w}px`;
-            stage.style.height = `${h}px`;
+            stage.style.width = `${sized.w}px`;
+            stage.style.height = `${sized.h}px`;
+            const mapImg = document.getElementById('tt-stage-map-img');
+            if (mapImg) {
+                const cls = resolveMapCrispCssClass(mapSrc, { natW, natH, isSvg });
+                mapImg.className = `tt-stage-map-img ${cls}`.trim();
+            }
+        }
+        const dimsChanged = Math.abs((prevW || 0) - sized.w) > 4 || Math.abs((prevH || 0) - sized.h) > 4;
+        const shouldResetCam = !window.tabletopCamera.initialized || window._ttPendingCameraFitMap === mapSrc;
+        if (dimsChanged && shouldResetCam && activeModule === 'tabletop') {
+            window._ttPendingCameraFitMap = null;
+            centerTabletopCameraReset();
         }
     };
-    if (cached) {
-        applyDims(cached.w, cached.h);
+    if (cached && cached.natW && cached.natH) {
+        applyNatDims(cached.natW, cached.natH);
         return;
+    }
+    if (!window.tabletopCamera.initialized) {
+        window._ttPendingCameraFitMap = mapSrc;
     }
     if (typeof Image !== 'undefined') {
         const img = new Image();
         img.onload = () => {
-            applyDims(img.naturalWidth, img.naturalHeight);
-            if (!window.tabletopCamera.initialized && activeModule === 'tabletop') {
-                centerTabletopCameraReset();
-            }
+            applyNatDims(img.naturalWidth || 1600, img.naturalHeight || 1000);
         };
         img.src = mapSrc;
     }
+}
+
+/* ------------------ DETECÇÃO GEOMÉTRICA DE NÉVOA (RETÂNGULO & POLÍGONO ROTACIONADOS) ------------------ */
+function isPointInsideActiveFog(wx, wy) {
+    if (!tabletopState || !tabletopState.fogEnabled || !Array.isArray(tabletopState.fogRegions) || tabletopState.fogRegions.length === 0) {
+        return false;
+    }
+    const px = Number(wx);
+    const py = Number(wy);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return false;
+
+    for (const raw of tabletopState.fogRegions) {
+        if (!raw) continue;
+        const f = typeof normalizeFogObj === 'function' ? normalizeFogObj(raw) : raw;
+        const fw = Math.max(1, Number(f.w) || 0);
+        const fh = Math.max(1, Number(f.h) || 0);
+        const fx = Number(f.x) || 0;
+        const fy = Number(f.y) || 0;
+        const cx = fx + fw / 2;
+        const cy = fy + fh / 2;
+        const rad = -(Number(f.rotation) || 0) * (Math.PI / 180);
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const dx = px - cx;
+        const dy = py - cy;
+        const rx = cx + dx * cos - dy * sin;
+        const ry = cy + dx * sin + dy * cos;
+        const lx = rx - fx;
+        const ly = ry - fy;
+        if (lx < 0 || lx > fw || ly < 0 || ly > fh) continue;
+
+        if (f.shape === 'polygon' && Array.isArray(f.points) && f.points.length >= 3) {
+            const nx = lx / fw;
+            const ny = ly / fh;
+            let inside = false;
+            for (let i = 0, j = f.points.length - 1; i < f.points.length; j = i++) {
+                const xi = Number(f.points[i].x) || 0;
+                const yi = Number(f.points[i].y) || 0;
+                const xj = Number(f.points[j].x) || 0;
+                const yj = Number(f.points[j].y) || 0;
+                const intersect = ((yi > ny) !== (yj > ny)) && (nx < ((xj - xi) * (ny - yi)) / ((yj - yi) || 1e-9) + xi);
+                if (intersect) inside = !inside;
+            }
+            if (inside) return true;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+function isTokenFootprintInActiveFog(x, y, sizeSquares = 1, gx = 56) {
+    const span = Math.max(24, (Number(sizeSquares) || 1) * (Number(gx) || 56) - 6);
+    const cx = (Number(x) || 0) + span / 2;
+    const cy = (Number(y) || 0) + span / 2;
+    return isPointInsideActiveFog(cx, cy);
 }
 
 function setTabletopToolMode(mode) {
@@ -1159,7 +1353,11 @@ function setTabletopToolMode(mode) {
 
     const vp = document.getElementById('tabletop-viewport');
     if (vp) {
-        vp.className = vp.className.replace(/\btool-\S+/g, '').trim() + ` tool-${mode}`;
+        vp.className = String(vp.className || '').replace(/\btool-\S+/g, '').trim() + ` tool-${mode}`;
+    }
+    const stageEl = document.getElementById('tabletop-stage');
+    if (stageEl) {
+        stageEl.className = String(stageEl.className || '').replace(/\btool-\S+/g, '').trim() + ` tool-${mode}`;
     }
 
     const tb = document.getElementById('tt-toolbar-tools-root');
@@ -1924,11 +2122,19 @@ function updateTabletopTokenDom(tokenId) {
     }
     const imgEl = el.querySelector('.tt-token-img');
     const initEl = el.querySelector('.tt-token-initials');
-    if (imgEl && tok.imgSrc && imgEl.getAttribute('src') !== tok.imgSrc) {
-        imgEl.dataset.fallbackIdx = '0';
-        imgEl.style.display = '';
-        imgEl.src = tok.imgSrc;
-        if (initEl) initEl.style.display = 'none';
+    if (imgEl && tok.imgSrc) {
+        if (imgEl.getAttribute('src') !== tok.imgSrc) {
+            imgEl.dataset.fallbackIdx = '0';
+            imgEl.style.display = '';
+            imgEl.src = tok.imgSrc;
+            if (initEl) initEl.style.display = 'none';
+        }
+        if (tok.imgFit && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.buildFramedImgStyleCss) {
+            imgEl.setAttribute('style', CompendioCharMedia.buildFramedImgStyleCss(tok.imgFit));
+        }
+    }
+    if (tok.imgFit && tok.imgFit.ringColor) {
+        el.style.borderColor = tok.imgFit.ringColor;
     }
     return true;
 }
@@ -1967,9 +2173,392 @@ function handleTabletopTokenImgError(imgEl) {
     if (initEl) initEl.style.display = '';
 }
 
+/* ------------------ SOBREPOSIÇÃO DE TOKENS & STACK PICKER ------------------ */
+function computeOverlappingTokenClusters(tokens, gx = 56) {
+    const stackCountById = {};
+    const peersById = {};
+    const threshold = Math.max(22, (Number(gx) || 56) * 0.65);
+    const list = Array.isArray(tokens) ? tokens : [];
+    for (let i = 0; i < list.length; i++) {
+        const a = list[i];
+        const spanA = Math.max(24, (Number(a.sizeSquares) || 1) * gx - 6);
+        const ax = (Number(a.x) || 0) + spanA / 2;
+        const ay = (Number(a.y) || 0) + spanA / 2;
+        const group = [];
+        for (let j = 0; j < list.length; j++) {
+            const b = list[j];
+            const spanB = Math.max(24, (Number(b.sizeSquares) || 1) * gx - 6);
+            const bx = (Number(b.x) || 0) + spanB / 2;
+            const by = (Number(b.y) || 0) + spanB / 2;
+            const dist = Math.hypot(ax - bx, ay - by);
+            if (dist <= threshold || (b.id === a.id)) {
+                group.push(b);
+            }
+        }
+        stackCountById[a.id] = group.length;
+        peersById[a.id] = group;
+    }
+    return { stackCountById, peersById };
+}
+
+function getOverlappingTokensForToken(tok, gx = 56) {
+    if (!tok || !Array.isArray(tabletopState?.tokens)) return [];
+    const visible = tabletopState.tokens.filter(t => isTokenVisibleToCurrentUser(t));
+    const spanA = Math.max(24, (Number(tok.sizeSquares) || 1) * gx - 6);
+    const ax = (Number(tok.x) || 0) + spanA / 2;
+    const ay = (Number(tok.y) || 0) + spanA / 2;
+    const threshold = Math.max(24, gx * 0.72);
+    return visible.filter(b => {
+        const spanB = Math.max(24, (Number(b.sizeSquares) || 1) * gx - 6);
+        const bx = (Number(b.x) || 0) + spanB / 2;
+        const by = (Number(b.y) || 0) + spanB / 2;
+        return Math.hypot(ax - bx, ay - by) <= threshold;
+    });
+}
+
+function getTokensIntersectingWorldPoint(wx, wy, gx = 56) {
+    const visible = Array.isArray(tabletopState?.tokens) ? tabletopState.tokens.filter(t => isTokenVisibleToCurrentUser(t)) : [];
+    const pad = 6;
+    return visible.filter(t => {
+        const sz = Math.max(24, (Number(t.sizeSquares) || 1) * gx - 6);
+        const tx = Number(t.x) || 0;
+        const ty = Number(t.y) || 0;
+        return wx >= tx - pad && wx <= tx + sz + pad && wy >= ty - pad && wy <= ty + sz + pad;
+    });
+}
+
+function focusAndSelectToken(tokenId) {
+    closeTokenStackPicker();
+    window.ttTokenFocusOrder = window.ttTokenFocusOrder || {};
+    window._ttTokenFocusSeq = (window._ttTokenFocusSeq || 1) + 1;
+    window.ttTokenFocusOrder[tokenId] = window._ttTokenFocusSeq;
+    clearAllTabletopSelections('token');
+    selectedTabletopTokenId = tokenId;
+    updateTabletopSelectionUI();
+}
+
+function cycleOverlappingToken(tokenId) {
+    const tok = tabletopState?.tokens?.find(t => String(t.id) === String(tokenId));
+    if (!tok) return;
+    const { gx } = getTabletopGridMetrics();
+    const peers = getOverlappingTokensForToken(tok, gx);
+    if (peers.length < 2) return;
+    const idx = peers.findIndex(t => String(t.id) === String(tokenId));
+    const next = peers[(idx + 1) % peers.length];
+    if (next) {
+        focusAndSelectToken(next.id);
+        showToast(`🎯 Selecionado: ${next.name}`);
+    }
+}
+
+function closeTokenStackPicker() {
+    const box = document.getElementById('tt-token-stack-picker');
+    if (box) {
+        box.innerHTML = '';
+        box.style.display = 'none';
+    }
+}
+
+function openTokenStackPicker(e, anchorTokenId, explicitList = null) {
+    if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+    }
+    const anchor = tabletopState?.tokens?.find(t => String(t.id) === String(anchorTokenId));
+    const { gx } = getTabletopGridMetrics();
+    const peers = Array.isArray(explicitList) && explicitList.length > 1
+        ? explicitList
+        : (anchor ? getOverlappingTokensForToken(anchor, gx) : []);
+    if (peers.length < 2) return;
+
+    const picker = document.getElementById('tt-token-stack-picker');
+    if (!picker) return;
+    const isGm = _isVttEffectiveGm();
+    const { w: stageW, h: stageH } = getTabletopStageDimensions();
+    const ax = anchor ? ((Number(anchor.x) || 0) + Math.max(24, (Number(anchor.sizeSquares) || 1) * gx - 6) + 8) : 40;
+    const ay = anchor ? Math.max(8, (Number(anchor.y) || 0) - 8) : 40;
+    const leftPx = Math.max(8, Math.min(stageW - 245, ax));
+    const topPx = Math.max(8, Math.min(stageH - 220, ay));
+
+    picker.innerHTML = `
+        <div class="tt-token-stack-picker">
+            <div class="tt-token-stack-picker-hdr">
+                <span>📚 Tokens neste ponto (${peers.length})</span>
+                <button type="button" class="btn-mini" style="padding:1px 5px;" onmousedown="event.stopPropagation();" onclick="closeTokenStackPicker()">✕</button>
+            </div>
+            ${peers.map(t => {
+                const icon = t.type === 'pc' ? '🛡️' : (t.type === 'gold' ? '🪙' : (t.type === 'chest' ? '🧰' : (t.type === 'item' ? '⚔️' : (t.type === 'npc' ? '🧙‍♂️' : '🐉'))));
+                const showExact = canSeeTokenExactStats(t);
+                const sub = t.type === 'gold'
+                    ? `${Number(t.goldAmount) || 0} PO`
+                    : (t.type === 'chest'
+                        ? formatChestSummaryText(t, isGm, 'badge')
+                        : (t.type === 'item' ? 'Objeto/Item' : (showExact ? `${t.hpCurrent}/${t.hpMax} PV · CA ${t.ac || '?'}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
+                const isSel = String(t.id) === String(selectedTabletopTokenId);
+                const safeArg = `'${String(t.id).replace(/'/g, "\\'")}'`;
+                return `
+                    <button type="button" class="tt-token-stack-opt ${isSel ? 'is-selected' : ''}" onmousedown="event.stopPropagation();" onclick="focusAndSelectToken(${safeArg})">
+                        <span>${icon}</span>
+                        <span style="min-width:0; flex:1;">
+                            <strong style="display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtmlText(t.name)}</strong>
+                            <span class="tt-token-stack-opt-sub">${escapeHtmlText(sub)}</span>
+                        </span>
+                    </button>
+                `;
+            }).join('')}
+        </div>
+    `;
+    picker.style.position = 'absolute';
+    picker.style.left = `${leftPx}px`;
+    picker.style.top = `${topPx}px`;
+    picker.style.display = 'block';
+    picker.style.zIndex = '95';
+}
+
+/* ------------------ POSICIONAMENTO INTERATIVO ("CARREGADO NA MÃO") ------------------ */
+function findNearestFreeSpawnCoords(centerX, centerY, sizeSquares = 1, blockFog = false) {
+    const { w: stageW, h: stageH } = getTabletopStageDimensions();
+    const { gx, gy, ox, oy } = getTabletopGridMetrics();
+    const sz = Math.max(24, (Number(sizeSquares) || 1) * gx - 6);
+    const snapOn = Boolean(tabletopState?.snapToGrid);
+    const stepX = Math.max(24, gx);
+    const stepY = Math.max(24, gy);
+    const clampCoords = (rx, ry) => ({
+        x: Math.max(12, Math.min(Math.max(12, stageW - sz - 12), Math.round(rx))),
+        y: Math.max(12, Math.min(Math.max(12, stageH - sz - 12), Math.round(ry)))
+    });
+
+    const baseRawX = (Number(centerX) || 200) - sz / 2;
+    const baseRawY = (Number(centerY) || 200) - sz / 2;
+    const base = snapOn ? snapTokenCoordsToGrid(baseRawX, baseRawY, { sizeSquares }) : clampCoords(baseRawX, baseRawY);
+
+    const isOccupied = (tx, ty) => {
+        const cx = tx + sz / 2;
+        const cy = ty + sz / 2;
+        return (tabletopState?.tokens || []).some(other => {
+            const osz = Math.max(24, (Number(other.sizeSquares) || 1) * gx - 6);
+            const ocx = (Number(other.x) || 0) + osz / 2;
+            const ocy = (Number(other.y) || 0) + osz / 2;
+            return Math.hypot(cx - ocx, cy - ocy) < Math.max(20, (sz + osz) * 0.32);
+        });
+    };
+
+    const isBlockedByFog = (tx, ty) => blockFog && isTokenFootprintInActiveFog(tx, ty, sizeSquares, gx);
+
+    if (!isOccupied(base.x, base.y) && !isBlockedByFog(base.x, base.y)) {
+        return base;
+    }
+
+    for (let radius = 1; radius <= 10; radius++) {
+        for (let dy = -radius; dy <= radius; dy++) {
+            for (let dx = -radius; dx <= radius; dx++) {
+                if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue;
+                const cand = clampCoords(base.x + dx * stepX, base.y + dy * stepY);
+                if (!isOccupied(cand.x, cand.y) && !isBlockedByFog(cand.x, cand.y)) {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    // Se todas próximas estiverem ocupadas, ao menos evita névoa para jogadores
+    if (blockFog && isBlockedByFog(base.x, base.y)) {
+        for (let sy = 20; sy < stageH - sz; sy += stepY) {
+            for (let sx = 20; sx < stageW - sz; sx += stepX) {
+                const cand = clampCoords(ox + sx, oy + sy);
+                if (!isBlockedByFog(cand.x, cand.y)) return cand;
+            }
+        }
+    }
+    return base;
+}
+
+function beginInteractiveTokenPlacement(tokenTemplate, opts = {}) {
+    if (!tokenTemplate) return;
+    window.ttTokenFocusOrder = window.ttTokenFocusOrder || {};
+    const center = getTabletopCameraCenterWorld();
+    const { gx } = getTabletopGridMetrics();
+    const sz = Math.max(24, (Number(tokenTemplate.sizeSquares) || 1) * gx - 6);
+    window.pendingTokenPlacement = {
+        token: Object.assign({}, tokenTemplate),
+        multi: Boolean(opts.multi),
+        revealKnowledgeCat: opts.revealKnowledgeCat || null,
+        revealKnowledgeKey: opts.revealKnowledgeKey || null,
+        worldX: Math.round(center.x - sz / 2),
+        worldY: Math.round(center.y - sz / 2)
+    };
+    // Fecha temporariamente a gaveta para não cobrir o mapa durante o clique de posicionamento
+    if (window.ttDrawerOpen) {
+        window._ttReopenDrawerAfterPlace = true;
+        window.ttDrawerOpen = false;
+    }
+    if (window.tabletopToolMode !== 'move') {
+        window.tabletopToolMode = 'move';
+    }
+    if (typeof activeModule !== 'undefined' && activeModule !== 'tabletop' && typeof switchMainModule === 'function') {
+        switchMainModule('tabletop');
+    } else {
+        renderTabletopModule();
+    }
+    showToast(`🎯 Clique no mapa para posicionar "${tokenTemplate.name}" (Esc cancela).`);
+}
+
+function cancelPendingTokenPlacement(silent = false) {
+    if (!window.pendingTokenPlacement) return;
+    window.pendingTokenPlacement = null;
+    if (window._ttReopenDrawerAfterPlace) {
+        window._ttReopenDrawerAfterPlace = false;
+        window.ttDrawerOpen = true;
+    }
+    renderTabletopModule();
+    if (!silent) showToast('✕ Posicionamento de token cancelado.');
+}
+
+function togglePendingPlacementMulti() {
+    if (!window.pendingTokenPlacement) return;
+    window.pendingTokenPlacement.multi = !window.pendingTokenPlacement.multi;
+    const root = document.getElementById('tt-placement-banner-root');
+    if (root) root.innerHTML = renderPlacementBannerHtml();
+}
+
+function renderPlacementBannerHtml() {
+    const pending = window.pendingTokenPlacement;
+    if (!pending || !pending.token) return '';
+    const tok = pending.token;
+    const icon = tok.type === 'pc' ? '🛡️' : (tok.type === 'gold' ? '🪙' : (tok.type === 'chest' ? '🧰' : (tok.type === 'item' ? '⚔️' : (tok.type === 'npc' ? '🧙‍♂️' : '🐉'))));
+    return `
+        <div class="tt-placement-banner" id="tt-placement-banner">
+            <strong>${icon} Posicionando: <span style="color:#ffd54f;">${escapeHtmlText(tok.name)}</span></strong>
+            <span style="color:#b8bdd0; font-size:11px;">Clique no mapa para colocar • Shift+Clique para repetir</span>
+            <button type="button" class="btn-mini ${pending.multi ? 'is-active' : ''}" onclick="togglePendingPlacementMulti()" title="Manter token carregado após posicionar para inserir múltiplos">🔁 Múltiplos</button>
+            <button type="button" class="btn-summon-card" style="padding:3px 9px; font-size:11px;" onclick="placePendingTokenAtCenter()" title="Posicionar automaticamente em um espaço livre próximo ao centro">📍 Centro</button>
+            <button type="button" class="btn-mini danger" onclick="cancelPendingTokenPlacement()">✕ Cancelar</button>
+        </div>
+    `;
+}
+
+function renderPlacementGhostHtml() {
+    const pending = window.pendingTokenPlacement;
+    if (!pending || !pending.token) return '';
+    const tok = pending.token;
+    const { gx } = getTabletopGridMetrics();
+    const footprint = Math.max(1, Number(tok.sizeSquares) || 1);
+    const sz = Math.max(24, gx * footprint - 6);
+    const x = Number(pending.worldX) || 0;
+    const y = Number(pending.worldY) || 0;
+    const isGm = _isVttEffectiveGm();
+    const invalidFog = !isGm && isTokenFootprintInActiveFog(x, y, footprint, gx);
+    const initials = tok.type === 'gold' ? '🪙' : (tok.type === 'chest' ? '🧰' : String(tok.name || '?').trim().slice(0, 2).toUpperCase());
+    const ghostFitStyle = (tok.imgFit && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.buildFramedImgStyleCss)
+        ? CompendioCharMedia.buildFramedImgStyleCss(tok.imgFit)
+        : '';
+    return `
+        <div id="tt-placement-ghost" class="tt-placement-ghost ${invalidFog ? 'is-invalid-fog' : ''}"
+             style="left:${x}px; top:${y}px; width:${sz}px; height:${sz}px;">
+            ${tok.imgSrc ? `<span class="tt-token-art-clip"><img class="tt-token-img" src="${escapeHtmlText(tok.imgSrc)}" alt="" ${ghostFitStyle ? `style="${ghostFitStyle}"` : ''}></span>` : `<span>${escapeHtmlText(initials)}</span>`}
+            <span class="tt-placement-ghost-tag">${invalidFog ? '🚫 Névoa de Guerra' : `📍 ${escapeHtmlText(tok.name)}`}</span>
+        </div>
+    `;
+}
+
+function updatePlacementGhostPosition(worldPt) {
+    const pending = window.pendingTokenPlacement;
+    if (!pending || !pending.token || !worldPt) return;
+    const tok = pending.token;
+    const { w: stageW, h: stageH } = getTabletopStageDimensions();
+    const { gx } = getTabletopGridMetrics();
+    const footprint = Math.max(1, Number(tok.sizeSquares) || 1);
+    const sz = Math.max(24, gx * footprint - 6);
+    let nx = Math.max(0, Math.min(stageW - sz, worldPt.x - sz / 2));
+    let ny = Math.max(0, Math.min(stageH - sz, worldPt.y - sz / 2));
+    if (tabletopState?.snapToGrid) {
+        const snapped = snapTokenCoordsToGrid(nx, ny, tok);
+        nx = Math.max(0, Math.min(stageW - sz, snapped.x));
+        ny = Math.max(0, Math.min(stageH - sz, snapped.y));
+    }
+    pending.worldX = Math.round(nx);
+    pending.worldY = Math.round(ny);
+
+    const ghost = document.getElementById('tt-placement-ghost');
+    if (ghost) {
+        ghost.style.left = `${pending.worldX}px`;
+        ghost.style.top = `${pending.worldY}px`;
+        const isGm = _isVttEffectiveGm();
+        const invalidFog = !isGm && isTokenFootprintInActiveFog(pending.worldX, pending.worldY, footprint, gx);
+        ghost.classList.toggle('is-invalid-fog', invalidFog);
+        const tag = ghost.querySelector('.tt-placement-ghost-tag');
+        if (tag) tag.textContent = invalidFog ? '🚫 Névoa de Guerra' : `📍 ${tok.name}`;
+    }
+}
+
+function confirmPendingTokenPlacementAt(worldX, worldY, keepForMulti = false) {
+    const pending = window.pendingTokenPlacement;
+    if (!pending || !pending.token) return null;
+    const tok = pending.token;
+    const isGm = _isVttEffectiveGm();
+    const { w: stageW, h: stageH } = getTabletopStageDimensions();
+    const { gx } = getTabletopGridMetrics();
+    const footprint = Math.max(1, Number(tok.sizeSquares) || 1);
+    const sz = Math.max(24, gx * footprint - 6);
+
+    let nx = Math.max(0, Math.min(stageW - sz, Math.round(worldX - sz / 2)));
+    let ny = Math.max(0, Math.min(stageH - sz, Math.round(worldY - sz / 2)));
+    if (tabletopState?.snapToGrid) {
+        const snapped = snapTokenCoordsToGrid(nx, ny, tok);
+        nx = Math.max(0, Math.min(stageW - sz, snapped.x));
+        ny = Math.max(0, Math.min(stageH - sz, snapped.y));
+    }
+
+    if (!isGm && isTokenFootprintInActiveFog(nx, ny, footprint, gx)) {
+        showToast('🌫️ Escolha um local fora da Névoa de Guerra para posicionar seu token.');
+        return null;
+    }
+
+    const placedTemplate = Object.assign({}, tok, {
+        x: nx,
+        y: ny,
+        _queuedMultiCopy: Boolean(keepForMulti || pending.multi)
+    });
+    const placed = _commitSpawnedTokenToBoard(placedTemplate, {
+        revealKnowledgeCat: pending.revealKnowledgeCat,
+        revealKnowledgeKey: pending.revealKnowledgeKey
+    });
+
+    if (!keepForMulti && !pending.multi) {
+        window.pendingTokenPlacement = null;
+        if (window._ttReopenDrawerAfterPlace) {
+            window._ttReopenDrawerAfterPlace = false;
+            window.ttDrawerOpen = true;
+        }
+    }
+    renderTabletopModule();
+    showToast(`🎲 "${placed.name}" posicionado no Tabletop!`);
+    return placed;
+}
+
+function placePendingTokenAtCenter() {
+    const pending = window.pendingTokenPlacement;
+    if (!pending || !pending.token) return null;
+    const center = getTabletopCameraCenterWorld();
+    const { gx } = getTabletopGridMetrics();
+    const free = findNearestFreeSpawnCoords(center.x, center.y, pending.token.sizeSquares || 1, !_isVttEffectiveGm());
+    const sz = Math.max(24, (Number(pending.token.sizeSquares) || 1) * gx - 6);
+    return confirmPendingTokenPlacementAt(free.x + sz / 2, free.y + sz / 2, pending.multi);
+}
+
 function updateTabletopSelectionUI() {
     document.querySelectorAll('.tt-token[data-token-id]').forEach(el => {
-        el.classList.toggle('selected-token', String(el.getAttribute('data-token-id')) === String(selectedTabletopTokenId));
+        const tid = String(el.getAttribute('data-token-id'));
+        const isSel = tid === String(selectedTabletopTokenId);
+        el.classList.toggle('selected-token', isSel);
+        if (!isSel) {
+            const isGmBoard = Boolean(document.getElementById('tabletop-stage')?.classList.contains('is-gm-board'));
+            const baseZ = isGmBoard ? 50 : 12;
+            const boost = (window.ttTokenFocusOrder && window.ttTokenFocusOrder[tid]) ? (window.ttTokenFocusOrder[tid] % 6) : 0;
+            el.style.zIndex = String(baseZ + boost);
+        } else {
+            el.style.zIndex = '';
+        }
     });
     document.querySelectorAll('.tt-aoe-wrapper[data-shape-id]').forEach(el => {
         el.classList.toggle('is-selected', String(el.getAttribute('data-shape-id')) === String(window.selectedShapeId));
@@ -1995,6 +2584,10 @@ function updateTabletopSelectionUI() {
 }
 
 function startDragTabletopToken(e, tokenId) {
+    // Se estiver posicionando novo token com o mouse carregado, deixa clique cair direto no stage
+    if (window.pendingTokenPlacement) {
+        return;
+    }
     // Passa cliques especiais (Ping / Régua / Calibração / Pincel / Texto / Desenho de Fog) para a lógica do estágio
     if (e.button === 2 || e.altKey || ['ruler', 'ping', 'calibrate', 'fog', 'text', 'brush'].includes(window.tabletopToolMode)) {
         return; // deixa propagar para onTabletopStageMouseDown
@@ -2002,15 +2595,21 @@ function startDragTabletopToken(e, tokenId) {
     if (e.button !== 0) return;
     e.stopPropagation();
 
+    closeTokenStackPicker();
     clearMyPersistentRuler(true);
     const tok = tabletopState.tokens.find(t => t.id === tokenId);
     if (!tok) return;
 
-    // Regra exata no modo 'move': clicar em um token NÃO selecionado apenas seleciona (sem arrastar já)
+    const { gx } = getTabletopGridMetrics();
+
+    // Regra exata no modo 'move': clicar em um token NÃO selecionado apenas seleciona (e abre seletor de pilha se houver sobreposição!)
     if (String(selectedTabletopTokenId) !== String(tokenId)) {
-        clearAllTabletopSelections('token');
-        selectedTabletopTokenId = tokenId;
-        updateTabletopSelectionUI();
+        const clickWorld = clientToWorldCoords(e.clientX, e.clientY);
+        const hitsAtPoint = getTokensIntersectingWorldPoint(clickWorld.x, clickWorld.y, gx);
+        focusAndSelectToken(tokenId);
+        if (hitsAtPoint.length > 1) {
+            openTokenStackPicker(null, tokenId, hitsAtPoint);
+        }
         return;
     }
 
@@ -2023,10 +2622,15 @@ function startDragTabletopToken(e, tokenId) {
     const tokenEl = e.currentTarget;
     const { w: stageW, h: stageH } = getTabletopStageDimensions();
     const scale = window.tabletopCamera?.scale || 1;
+    const isGm = _isVttEffectiveGm();
     const startMouseX = e.clientX;
     const startMouseY = e.clientY;
     const origX = Number(tok.x) || 0;
     const origY = Number(tok.y) || 0;
+    const wasInFog = !isGm && isTokenFootprintInActiveFog(origX, origY, tok.sizeSquares || 1, gx);
+    let lastValidX = origX;
+    let lastValidY = origY;
+    let blockedByFogAny = false;
     let movedAny = false;
     let lastDeltaSent = 0;
 
@@ -2036,10 +2640,28 @@ function startDragTabletopToken(e, tokenId) {
         const dx = (moveEv.clientX - startMouseX) / scale;
         const dy = (moveEv.clientY - startMouseY) / scale;
         if (Math.abs(dx) > 2 || Math.abs(dy) > 2) movedAny = true;
-        const nx = Math.max(0, Math.min(stageW - 40, origX + dx));
-        const ny = Math.max(0, Math.min(stageH - 40, origY + dy));
-        tok.x = Math.round(nx);
-        tok.y = Math.round(ny);
+        const sz = Math.max(24, (Number(tok.sizeSquares) || 1) * gx - 6);
+        let nx = Math.round(Math.max(0, Math.min(stageW - sz, origX + dx)));
+        let ny = Math.round(Math.max(0, Math.min(stageH - sz, origY + dy)));
+
+        if (!isGm && isTokenFootprintInActiveFog(nx, ny, tok.sizeSquares || 1, gx)) {
+            if (!wasInFog || !isTokenFootprintInActiveFog(lastValidX, lastValidY, tok.sizeSquares || 1, gx)) {
+                blockedByFogAny = true;
+                tokenEl.classList.add('is-fog-blocked-drag');
+                tok.x = lastValidX;
+                tok.y = lastValidY;
+                tokenEl.style.left = `${tok.x}px`;
+                tokenEl.style.top = `${tok.y}px`;
+                return;
+            }
+        } else {
+            tokenEl.classList.remove('is-fog-blocked-drag');
+            lastValidX = nx;
+            lastValidY = ny;
+        }
+
+        tok.x = nx;
+        tok.y = ny;
         tokenEl.style.left = `${tok.x}px`;
         tokenEl.style.top = `${tok.y}px`;
         const now = Date.now();
@@ -2053,12 +2675,22 @@ function startDragTabletopToken(e, tokenId) {
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
         window.ttActiveInteraction = null;
+        tokenEl.classList.remove('is-fog-blocked-drag');
         if (movedAny && tabletopState.snapToGrid) {
             const snapped = snapTokenCoordsToGrid(tok.x, tok.y, tok);
-            tok.x = snapped.x;
-            tok.y = snapped.y;
+            if (!isGm && isTokenFootprintInActiveFog(snapped.x, snapped.y, tok.sizeSquares || 1, gx) && (!wasInFog || !isTokenFootprintInActiveFog(lastValidX, lastValidY, tok.sizeSquares || 1, gx))) {
+                tok.x = lastValidX;
+                tok.y = lastValidY;
+                blockedByFogAny = true;
+            } else {
+                tok.x = snapped.x;
+                tok.y = snapped.y;
+            }
             tokenEl.style.left = `${tok.x}px`;
             tokenEl.style.top = `${tok.y}px`;
+        }
+        if (blockedByFogAny) {
+            showToast('🌫️ Jogadores não podem mover tokens para dentro da Névoa de Guerra!');
         }
         if (movedAny) {
             saveLocalPersistence();
@@ -2138,6 +2770,9 @@ function renderRemoteCursorsLayer() {
 
 function onTabletopViewportMouseMove(e) {
     const world = clientToWorldCoords(e.clientX, e.clientY);
+    if (window.pendingTokenPlacement) {
+        updatePlacementGhostPosition(world);
+    }
     if (window.tabletopToolMode === 'fog' && window.fogDrawShape === 'polygon' && Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
         updateFogPolygonDraftPreview(world);
     }
@@ -3616,6 +4251,8 @@ function onTabletopStageMouseDown(e) {
     const stage = document.getElementById('tabletop-stage');
     if (!stage) return;
 
+    if (typeof closeTokenStackPicker === 'function') closeTokenStackPicker();
+
     // Toda nova interação do usuário encerra a régua anterior deste client (até próximo clique)
     clearMyPersistentRuler(true);
 
@@ -3624,6 +4261,20 @@ function onTabletopStageMouseDown(e) {
     const startY = worldStart.y;
     const activePl = getActivePlayer();
     const isGm = _isVttEffectiveGm(activePl);
+
+    // 0. Modo "Carregado na Mão" (Posicionamento Interativo de Token)
+    if (window.pendingTokenPlacement) {
+        if (e.button === 2) {
+            e.preventDefault();
+            cancelPendingTokenPlacement();
+            return;
+        }
+        if (e.button === 0) {
+            e.preventDefault();
+            confirmPendingTokenPlacementAt(startX, startY, Boolean(e.shiftKey));
+            return;
+        }
+    }
 
     // 1. Ping (1-shot quando vindo do modo 'ping' -> retorna ao modo 'move' logo após)
     if (e.altKey || (window.tabletopToolMode === 'ping' && e.button === 0)) {
@@ -4010,7 +4661,40 @@ function filterTokenDrawerCards(query) {
     }
 }
 
-function sendCharacterToTabletop(charId) {
+function _commitSpawnedTokenToBoard(tok, opts = {}) {
+    ensureTabletopExtendedState();
+    const prefix = tok.type === 'gold' ? 'tok-gold-' : (tok.type === 'chest' ? 'tok-chest-' : 'tok-');
+    const finalTok = Object.assign({}, tok, {
+        id: tok._queuedMultiCopy
+            ? (prefix + Date.now().toString(36) + '-' + Math.floor(Math.random() * 10000))
+            : (tok.id || (prefix + Date.now().toString(36) + '-' + Math.floor(Math.random() * 10000)))
+    });
+    delete finalTok._queuedMultiCopy;
+
+    if (opts.revealKnowledgeCat && opts.revealKnowledgeKey && typeof getEntityKnowledgeRecord === 'function') {
+        const knowRec = getEntityKnowledgeRecord(opts.revealKnowledgeCat, opts.revealKnowledgeKey);
+        if (knowRec && knowRec.globalLevel === 'hidden') knowRec.globalLevel = 'sighted';
+    }
+
+    tabletopState.tokens.push(finalTok);
+    window.ttTokenFocusOrder = window.ttTokenFocusOrder || {};
+    window._ttTokenFocusSeq = (window._ttTokenFocusSeq || 1) + 1;
+    window.ttTokenFocusOrder[finalTok.id] = window._ttTokenFocusSeq;
+    clearAllTabletopSelections('token');
+    selectedTabletopTokenId = finalTok.id;
+    saveLocalPersistence();
+    if (opts.revealKnowledgeCat && typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastKnowledge) {
+        CompendioNetAdapter.broadcastKnowledge();
+    }
+    if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
+        CompendioNetAdapter.broadcastTokenDelta('upsert', finalTok);
+    } else if (typeof CompendioNetAdapter !== 'undefined') {
+        CompendioNetAdapter.broadcastTabletop();
+    }
+    return finalTok;
+}
+
+function sendCharacterToTabletop(charId, opts = {}) {
     const c = charactersData.find(x => x.id === charId);
     if (!c) return;
     if (!_isVttEffectiveGm() && typeof canAccessFullCharacterSheet === 'function' && !canAccessFullCharacterSheet(c)) {
@@ -4019,9 +4703,13 @@ function sendCharacterToTabletop(charId) {
     }
     let existing = tabletopState.tokens.find(t => t.refId === c.id);
     if (!existing) {
-        const center = getTabletopCameraCenterWorld();
         const { gx } = getTabletopGridMetrics();
-        const spread = (tabletopState.tokens.length % 5) * Math.round(gx * 0.45);
+        const center = getTabletopCameraCenterWorld();
+        const isPlayer = !_isVttEffectiveGm();
+        const freePos = findNearestFreeSpawnCoords(center.x, center.y, 1, isPlayer);
+        const vis = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.resolveCharacterVisuals)
+            ? CompendioCharMedia.resolveCharacterVisuals(c)
+            : { tokenSrc: c.tokenImg || '', tokenFit: c.tokenFit || null };
         const tok = {
             id: 'tok-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 100),
             refId: c.id,
@@ -4032,37 +4720,49 @@ function sendCharacterToTabletop(charId) {
             groupKey: '',
             ownerId: c.ownerId,
             locked: false,
-            x: Math.max(12, center.x - Math.round(gx / 2) + spread),
-            y: Math.max(12, center.y - Math.round(gx / 2)),
+            x: freePos.x,
+            y: freePos.y,
             hpCurrent: c.hpCurrent,
             hpMax: c.hpMax,
             ac: c.ac,
-            imgSrc: c.tokenImg || ''
+            sizeSquares: 1,
+            imgSrc: vis.tokenSrc || '',
+            imgFit: vis.tokenFit || null
         };
-        tabletopState.tokens.push(tok);
-        selectedTabletopTokenId = tok.id;
-        saveLocalPersistence();
-        if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
-            CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
-        } else if (typeof CompendioNetAdapter !== 'undefined') {
-            CompendioNetAdapter.broadcastTabletop();
+        if (opts && opts.placeInteractive) {
+            beginInteractiveTokenPlacement(tok, { multi: false });
+            return;
         }
+        _commitSpawnedTokenToBoard(tok);
     } else {
         selectTabletopToken(existing.id);
+        const { gx } = getTabletopGridMetrics();
+        const span = (Number(existing.sizeSquares) || 1) * gx;
+        centerTabletopCameraOnWorld((Number(existing.x) || 0) + span / 2, (Number(existing.y) || 0) + span / 2);
     }
     if (activeModule !== 'tabletop') switchMainModule('tabletop');
     else renderTabletopModule();
-    showToast(`🎲 "${c.name}" posicionado no Tabletop!`);
+    showToast(`🎲 "${c.name}" ${existing ? 'centralizado' : 'posicionado'} no Tabletop!`);
 }
 
-async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle = '') {
+function _findCompendiumEntry(root, groupKey, itemKey) {
+    if (!root || !itemKey) return null;
+    if (groupKey && root[groupKey]?.children?.[itemKey]) return root[groupKey].children[itemKey];
+    if (root[itemKey] && !root[itemKey].children) return root[itemKey];
+    for (const val of Object.values(root)) {
+        if (val && val.children && val.children[itemKey]) return val.children[itemKey];
+    }
+    return root[itemKey] || null;
+}
+
+async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle = '', opts = {}) {
     if (!_isVttEffectiveGm()) {
         showToast('🔒 Apenas o Mestre pode posicionar criaturas, mapas ou itens do Compêndio no Tabletop.');
         return;
     }
     if (cat === 'maps') {
         const root = compendioData.maps || {};
-        const entry = groupKey ? root[groupKey]?.children?.[itemKey] : root[itemKey];
+        const entry = _findCompendiumEntry(root, groupKey, itemKey);
         if (entry?.path || entry?.inlineContent) {
             const mapSrc = (entry.path && !/^data:/i.test(entry.path) && entry.inlineContent && isRawSvgMarkup(entry.inlineContent))
                 ? entry.path
@@ -4082,17 +4782,18 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
     }
 
     const root = compendioData[cat] || {};
-    const entry = groupKey ? root[groupKey]?.children?.[itemKey] : root[itemKey];
+    const entry = _findCompendiumEntry(root, groupKey, itemKey);
     const title = entry?.title || fallbackTitle || itemKey;
 
     if (typeof fetchCompendiumLocalAssets === 'function') {
         await fetchCompendiumLocalAssets();
     }
 
-    const activeMatches = activeItemContext && activeItemContext.key === itemKey
-        && (!activeItemContext.category || activeItemContext.category === cat);
-    let loadedJson = (activeMatches && activeItemContext.loadedJson) ? activeItemContext.loadedJson : null;
-    let loadedHtml = (activeMatches && activeItemContext.loadedHtml) ? activeItemContext.loadedHtml : '';
+    const curActCtx = typeof activeItemContext !== 'undefined' ? activeItemContext : null;
+    const activeMatches = curActCtx && curActCtx.key === itemKey
+        && (!curActCtx.category || curActCtx.category === cat);
+    let loadedJson = (activeMatches && curActCtx.loadedJson) ? curActCtx.loadedJson : null;
+    let loadedHtml = (activeMatches && curActCtx.loadedHtml) ? curActCtx.loadedHtml : '';
     let rawText = entry?.inlineContent || '';
 
     if (!loadedJson && !loadedHtml && !rawText && entry) {
@@ -4131,11 +4832,7 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
 
     const tokenType = isItemCat ? 'item' : (cat === 'npcs' ? 'npc' : 'monster');
     const center = getTabletopCameraCenterWorld();
-    const { gx } = getTabletopGridMetrics();
-    const spread = (tabletopState.tokens.length % 5) * Math.round(gx * 0.45);
-
-    const knowRec = getEntityKnowledgeRecord(cat, itemKey);
-    if (knowRec.globalLevel === 'hidden') knowRec.globalLevel = 'sighted';
+    const freePos = findNearestFreeSpawnCoords(center.x, center.y, sizeSquares, false);
 
     const resolvedName = meta.title || title;
     const tok = {
@@ -4148,8 +4845,8 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
         type: tokenType,
         ownerId: 'gm-master',
         locked: false,
-        x: Math.max(12, center.x - Math.round((gx * sizeSquares) / 2) + spread),
-        y: Math.max(12, center.y - Math.round((gx * sizeSquares) / 2)),
+        x: freePos.x,
+        y: freePos.y,
         hpCurrent: hp,
         hpMax: hp,
         ac,
@@ -4157,18 +4854,21 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
         sizeSquares,
         imgSrc
     };
-    tabletopState.tokens.push(tok);
-    selectedTabletopTokenId = tok.id;
-    saveLocalPersistence();
-    CompendioNetAdapter.broadcastKnowledge();
-    if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
-        CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
-    } else {
-        CompendioNetAdapter.broadcastTabletop();
+
+    if (opts && opts.placeInteractive) {
+        beginInteractiveTokenPlacement(tok, {
+            multi: Boolean(opts.multi),
+            revealKnowledgeCat: cat,
+            revealKnowledgeKey: itemKey
+        });
+        return tok;
     }
+
+    _commitSpawnedTokenToBoard(tok, { revealKnowledgeCat: cat, revealKnowledgeKey: itemKey });
     if (activeModule !== 'tabletop') switchMainModule('tabletop');
     else renderTabletopModule();
     showToast(`🎲 Token "${title}" posicionado no Tabletop!`);
+    return tok;
 }
 
 function spawnGoldTokenOnTabletop(amount = 50, locked = false, label = 'Saco de Ouro', opts = {}) {
@@ -4179,7 +4879,7 @@ function spawnGoldTokenOnTabletop(amount = 50, locked = false, label = 'Saco de 
     }
     ensureTabletopExtendedState();
     const center = getTabletopCameraCenterWorld();
-    const { gx } = getTabletopGridMetrics();
+    const freePos = findNearestFreeSpawnCoords(center.x, center.y, 1, false);
     const goldVal = Math.max(1, Math.floor(Number(amount) || 50));
     const tok = {
         id: 'tok-gold-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 100),
@@ -4193,21 +4893,18 @@ function spawnGoldTokenOnTabletop(amount = 50, locked = false, label = 'Saco de 
         allowedPlayerIds: Array.isArray(opts?.allowedPlayerIds) ? opts.allowedPlayerIds.slice() : [],
         allowedCharIds: Array.isArray(opts?.allowedCharIds) ? opts.allowedCharIds.slice() : [],
         goldAmount: goldVal,
-        x: Math.max(12, center.x - Math.round(gx / 2)),
-        y: Math.max(12, center.y - Math.round(gx / 2)),
+        x: freePos.x,
+        y: freePos.y,
         hpCurrent: 1,
         hpMax: 1,
         ac: 10,
         sizeSquares: 1
     };
-    tabletopState.tokens.push(tok);
-    selectedTabletopTokenId = tok.id;
-    saveLocalPersistence();
-    if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
-        CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
-    } else {
-        CompendioNetAdapter.broadcastTabletop();
+    if (opts && opts.placeInteractive) {
+        beginInteractiveTokenPlacement(tok, { multi: Boolean(opts.multi) });
+        return tok;
     }
+    _commitSpawnedTokenToBoard(tok);
     renderTabletopModule();
     showToast(`🪙 Token de Ouro (${goldVal} PO) posicionado!`);
     return tok;
@@ -4230,7 +4927,7 @@ function spawnChestTokenOnTabletop(labelOrCfg = 'Baú de Tesouro', gold = 25, it
         }, opts || {});
 
     const center = getTabletopCameraCenterWorld();
-    const { gx } = getTabletopGridMetrics();
+    const freePos = findNearestFreeSpawnCoords(center.x, center.y, 1, false);
     const tok = {
         id: 'tok-chest-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 100),
         refId: 'chest',
@@ -4245,21 +4942,18 @@ function spawnChestTokenOnTabletop(labelOrCfg = 'Baú de Tesouro', gold = 25, it
         allowedCharIds: Array.isArray(cfg.allowedCharIds) ? cfg.allowedCharIds.slice() : [],
         chestGold: Math.max(0, Math.floor(Number(cfg.chestGold) || 0)),
         chestItems: Array.isArray(cfg.chestItems) ? cfg.chestItems.map(it => Object.assign({}, it)) : [],
-        x: Math.max(12, center.x - Math.round(gx / 2)),
-        y: Math.max(12, center.y - Math.round(gx / 2)),
+        x: freePos.x,
+        y: freePos.y,
         hpCurrent: 10,
         hpMax: 10,
         ac: 15,
         sizeSquares: 1
     };
-    tabletopState.tokens.push(tok);
-    selectedTabletopTokenId = tok.id;
-    saveLocalPersistence();
-    if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
-        CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
-    } else {
-        CompendioNetAdapter.broadcastTabletop();
+    if (cfg.placeInteractive) {
+        beginInteractiveTokenPlacement(tok, { multi: false });
+        return tok;
     }
+    _commitSpawnedTokenToBoard(tok);
     renderTabletopModule();
     if (!cfg.skipOpenAfterSpawn) openChestTokenModal(tok.id);
     else showToast(`🧰 "${tok.name}" posicionado no Tabletop!`);
@@ -4298,11 +4992,17 @@ function renderTokenDrawerPanelHtml(isGm) {
             const isVis = matchesSearch(c.name);
             if (isVis) matchCount++;
             const ownerShown = typeof getPlayerDisplayName === 'function' ? getPlayerDisplayName(c.ownerId, c.ownerName || '') : (c.ownerName || '');
+            const drawerAvatar = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml)
+                ? CompendioCharMedia.renderCharacterAvatarThumbHtml(c, 30, '🛡️')
+                : '🛡️';
             return `
-                <div class="tt-drawer-card" style="display:${isVis ? 'flex' : 'none'};" data-drawer-title="${titleLower}" onclick="sendCharacterToTabletop('${c.id}')">
-                    <div class="tt-drawer-card-info">
-                        <strong>🛡️ ${escapeHtmlText(c.name)}</strong>
-                        <span>${c.hpCurrent}/${c.hpMax} PV · CA ${c.ac || 10}${ownerShown ? ` · ${escapeHtmlText(ownerShown)}` : ''}</span>
+                <div class="tt-drawer-card" style="display:${isVis ? 'flex' : 'none'};" data-drawer-title="${titleLower}" onclick="sendCharacterToTabletop('${c.id}', { placeInteractive: true })">
+                    <div class="tt-drawer-card-info" style="display:flex; align-items:center; gap:8px;">
+                        ${drawerAvatar}
+                        <div style="min-width:0; flex:1;">
+                            <strong>${escapeHtmlText(c.name)}</strong>
+                            <span>${c.hpCurrent}/${c.hpMax} PV · CA ${c.ac || 10}${ownerShown ? ` · ${escapeHtmlText(ownerShown)}` : ''}</span>
+                        </div>
                     </div>
                     <span class="btn-mini" style="flex:0 0 auto;">＋ Mesa</span>
                 </div>
@@ -4322,7 +5022,7 @@ function renderTokenDrawerPanelHtml(isGm) {
                         <input type="number" id="drawer-gold-amount" class="form-control" style="width:92px; padding:5px 8px; font-size:12px;" value="50" min="1" title="Quantidade de PO">
                         <span style="font-size:11px; color:#9da3b8;">PO</span>
                         <label style="font-size:11px; color:#ccc; display:flex; align-items:center; gap:3px; cursor:pointer;" title="Posicionar inicialmente oculto para jogadores"><input type="checkbox" id="drawer-gold-hidden"> 🙈 Oculto</label>
-                        <button type="button" class="btn-summon-card" style="flex:1; padding:6px 10px;" onclick="spawnGoldTokenOnTabletop(document.getElementById('drawer-gold-amount').value, false, document.getElementById('drawer-gold-label').value, { hiddenFromPlayers: Boolean(document.getElementById('drawer-gold-hidden')?.checked) })">＋ Posicionar Ouro</button>
+                        <button type="button" class="btn-summon-card" style="flex:1; padding:6px 10px;" onclick="spawnGoldTokenOnTabletop(document.getElementById('drawer-gold-amount').value, false, document.getElementById('drawer-gold-label').value, { hiddenFromPlayers: Boolean(document.getElementById('drawer-gold-hidden')?.checked), placeInteractive: true })">＋ Posicionar Ouro</button>
                     </div>
                 </div>
                 <div class="tt-drawer-loot-box" style="border-color:#d8b467;">
@@ -4381,7 +5081,7 @@ function renderTokenDrawerPanelHtml(isGm) {
             if (isVis) matchCount++;
             const args = `'${e.category}', '${String(e.groupKey || '').replace(/'/g, "\\'")}', '${String(e.itemKey || '').replace(/'/g, "\\'")}', '${escapeHtmlText(e.title).replace(/'/g, "\\'")}'`;
             return `
-                <div class="tt-drawer-card" style="display:${isVis ? 'flex' : 'none'};" data-drawer-title="${titleLower}" onclick="spawnCompendiumEntityToken(${args})">
+                <div class="tt-drawer-card" style="display:${isVis ? 'flex' : 'none'};" data-drawer-title="${titleLower}" onclick="spawnCompendiumEntityToken(${args}, { placeInteractive: true })">
                     <div class="tt-drawer-card-info">
                         <strong>${escapeHtmlText(e.title)}</strong>
                         <span>${escapeHtmlText(e.category)}</span>
@@ -4852,7 +5552,7 @@ function removeDraftChestItem(itemId) {
 function confirmCreateChestTokenOnTabletop() {
     const draft = window._pendingChestCreateDraft;
     if (!draft) return;
-    const cfg = Object.assign({}, draft, { skipOpenAfterSpawn: true });
+    const cfg = Object.assign({}, draft, { skipOpenAfterSpawn: true, placeInteractive: true });
     closeChestTokenModal();
     spawnChestTokenOnTabletop(cfg);
 }
@@ -5192,10 +5892,18 @@ function buildSelectedControlBarHtml(isGm) {
             ? `<button type="button" class="btn-mini ${selectedTok.locked ? 'is-active' : ''}" onclick="toggleTabletopTokenLock('${selectedTok.id}')" title="Travar/Destravar token no mapa">${selectedTok.locked ? '🔒 Travado' : '🔓 Livre'}</button>`
             : '';
         const isCombatant = selectedTok.type !== 'item' && selectedTok.type !== 'gold' && selectedTok.type !== 'chest';
+        const gmMetricsSel = getTabletopGridMetrics();
+        const overlapPeers = typeof getOverlappingTokensForToken === 'function'
+            ? getOverlappingTokensForToken(selectedTok, gmMetricsSel.gx)
+            : [];
+        const stackSwitchBtn = overlapPeers.length > 1
+            ? `<button type="button" class="btn-mini" onclick="cycleOverlappingToken('${selectedTok.id}')" title="Alternar seleção entre tokens sobrepostos neste local">📚 Sobrepostos (${overlapPeers.length})</button>`
+            : '';
 
         return `
             <div style="display:flex; align-items:center; gap:5px; background:#18191f; padding:4px 8px; border-radius:5px; border:1px solid #d8b467; flex-wrap:wrap;">
                 <strong style="color:#f2cf83; font-size:12px;">${escapeHtmlText(selectedTok.name)}: ${hpDisplay}</strong>
+                ${stackSwitchBtn}
                 ${(selectedTok.type === 'gold' || selectedTok.type === 'chest')
                     ? `<button type="button" class="btn-summon-card" style="padding:3px 8px; font-size:11px;" onclick="openInteractiveTokenModal('${selectedTok.id}')">${selectedTok.type === 'gold' ? '🪙 Coletar/Editar' : '🧰 Abrir Baú'}</button>`
                     : `<button type="button" class="btn-mini" onclick="openSheetFromTabletopToken('${selectedTok.id}')" title="Abrir Ficha deste token">📄 Ficha</button>`}
@@ -5296,6 +6004,7 @@ function buildSelectedControlBarHtml(isGm) {
                 <label style="font-size:11px; color:#ccc;">L:<input type="number" class="card-hp-input" style="width:48px;" min="16" value="${fg.w}" onchange="updateFogField(${fId}, 'w', Math.max(16, Number(this.value)||60))"></label>
                 <label style="font-size:11px; color:#ccc;">A:<input type="number" class="card-hp-input" style="width:48px;" min="16" value="${fg.h}" onchange="updateFogField(${fId}, 'h', Math.max(16, Number(this.value)||60))"></label>
                 <label style="font-size:11px; color:#ccc;">°:<input type="number" class="card-hp-input" style="width:44px;" value="${fg.rotation}" onchange="updateFogField(${fId}, 'rotation', Number(this.value)||0)"></label>
+                <button type="button" class="btn-mini ${window.ttFogLockedForEdit ? 'is-active' : ''}" onclick="toggleTabletopFogLock()" title="Travar cliques na névoa para mover tokens sem esbarrar na fog">${window.ttFogLockedForEdit ? '🔒 Destravar' : '🔓 Travar Fog'}</button>
                 <button type="button" class="btn-mini danger" onclick="removeFogRegion(${fId}, event)" title="Remover esta área de Névoa">🗑️ Remover Fog</button>
             </div>
         `;
@@ -5446,7 +6155,10 @@ function renderTabletopModule() {
         window.tabletopCamera.stageHeight = 1000;
     }
     const { w: stageW, h: stageH } = getTabletopStageDimensions();
-    const stageBgStyle = resolvedMapBg ? `background-image: url('${resolvedMapBg.replace(/'/g, "\\'")}');` : '';
+    const mapCrispCls = resolvedMapBg ? resolveMapCrispCssClass(resolvedMapBg) : '';
+    const stageMapImgHtml = resolvedMapBg
+        ? `<img id="tt-stage-map-img" class="tt-stage-map-img ${mapCrispCls}" src="${escapeHtmlText(resolvedMapBg)}" alt="" decoding="sync" draggable="false">`
+        : '';
 
     const aoeHtml = (tabletopState.aoeTemplates || []).map(a => buildSingleShapeWrapperHtml(a, gmMetrics.gx)).join('');
     const drawingsHtml = (tabletopState.drawings || []).map(d => buildSingleDrawingWrapperHtml(d, isGm)).join('');
@@ -5455,6 +6167,10 @@ function renderTabletopModule() {
     const fogHtml = tabletopState.fogEnabled
         ? (tabletopState.fogRegions || []).map(f => buildSingleFogRegionHtml(f, isGm)).join('')
         : '';
+
+    const stackClusters = typeof computeOverlappingTokenClusters === 'function'
+        ? computeOverlappingTokenClusters(visibleTokens, gmMetrics.gx)
+        : { stackCountById: {}, peersById: {} };
 
     const tokensHtml = visibleTokens.map(t => {
         const isSel = String(t.id) === String(selectedTabletopTokenId) ? 'selected-token' : '';
@@ -5478,29 +6194,56 @@ function renderTabletopModule() {
                 : (t.type === 'item'
                     ? '⚔️ Item'
                     : (showExact ? `${t.hpCurrent}/${t.hpMax}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
+        const isCombatantTok = t.type === 'pc' || t.type === 'monster' || t.type === 'npc';
+        const hpMaxNum = Math.max(1, Number(t.hpMax) || 1);
+        const hpCurNum = Math.max(0, Number(t.hpCurrent) || 0);
+        const hpRatio = Math.max(0, Math.min(1, hpCurNum / hpMaxNum));
+        const hpBarColor = hpRatio > 0.55 ? '#66bb6a' : (hpRatio > 0.25 ? '#ffa726' : '#ef5350');
+        const hpBarHtml = isCombatantTok
+            ? `<div class="tt-token-hp-bar"><div class="tt-token-hp-fill" style="width:${Math.round(hpRatio * 100)}%; background:${hpBarColor};"></div></div>`
+            : '';
         const isLootTok = (t.type === 'gold' || t.type === 'chest');
         const imgCandidates = isLootTok
             ? (t.imgSrc ? [t.imgSrc] : [])
             : (typeof getTokenRenderImageCandidates === 'function' ? getTokenRenderImageCandidates(t) : (t.imgSrc ? [t.imgSrc] : []));
         const primaryImg = imgCandidates[0] || '';
         const escapedFallbacks = escapeHtmlText(JSON.stringify(imgCandidates));
+        const linkedPc = (t.type === 'pc' && t.refId && typeof charactersData !== 'undefined')
+            ? charactersData.find(c => c && c.id === t.refId)
+            : null;
+        const resolvedFit = t.imgFit || (linkedPc && linkedPc.tokenFit) || null;
+        const customRingColor = resolvedFit && resolvedFit.ringColor ? resolvedFit.ringColor : '';
         const ownerColor = (t.type === 'pc' && t.ownerId && typeof getPlayerColor === 'function') ? getPlayerColor(t.ownerId) : '';
-        const ownerBorderStyle = ownerColor && !isTurnActive ? `border-color:${ownerColor}; box-shadow:0 0 10px ${ownerColor}66;` : '';
+        const ringColor = customRingColor || ownerColor;
+        const ownerBorderStyle = ringColor && !isTurnActive ? `border-color:${ringColor}; box-shadow:0 0 10px ${ringColor}66;` : '';
+        const tokenImgFitStyle = (resolvedFit && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.buildFramedImgStyleCss)
+            ? CompendioCharMedia.buildFramedImgStyleCss(resolvedFit)
+            : '';
         const ownerDotHtml = ownerColor ? `<span class="tt-token-owner-dot" style="background:${escapeHtmlText(ownerColor)};"></span>` : '';
         const lockBadgeHtml = t.locked ? `<span class="tt-token-lock-badge" title="Travado pelo Mestre">🔒</span>` : '';
         const hiddenBadgeHtml = (isGm && t.hiddenFromPlayers) ? `<span class="tt-token-hidden-badge" title="Oculto dos jogadores">🙈</span>` : '';
+        const stackCount = Number(stackClusters.stackCountById[t.id]) || 1;
+        const safeTidArg = `'${String(t.id).replace(/'/g, "\\'")}'`;
+        const stackBadgeHtml = stackCount > 1
+            ? `<button type="button" class="tt-token-stack-badge" onmousedown="openTokenStackPicker(event, ${safeTidArg})" onclick="event.stopPropagation();" title="${stackCount} tokens próximos — clique para selecionar qualquer um">📚${stackCount}</button>`
+            : '';
+        const baseZ = isGm ? 50 : 12;
+        const focusBoost = window.ttTokenFocusOrder && window.ttTokenFocusOrder[t.id] ? (window.ttTokenFocusOrder[t.id] % 6) : 0;
+        const tokenZStyle = isSel ? '' : `z-index:${baseZ + focusBoost};`;
         return `
             <div class="tt-token ${typeCls} ${isSel} ${turnCls} ${lockCls} ${hiddenCls}"
                  data-token-id="${escapeHtmlText(t.id)}"
-                 style="left:${t.x}px; top:${t.y}px; width:${sz}px; height:${sz}px; opacity:${t.hiddenFromPlayers ? '0.48' : (canMove ? '1' : '0.94')}; ${ownerBorderStyle}"
+                 style="left:${t.x}px; top:${t.y}px; width:${sz}px; height:${sz}px; ${tokenZStyle} opacity:${t.hiddenFromPlayers ? '0.48' : (canMove ? '1' : '0.94')}; ${ownerBorderStyle}"
                  onmousedown="startDragTabletopToken(event, '${t.id}')"
                  ondblclick="openSheetFromTabletopToken('${t.id}')"
                  title="${escapeHtmlText(t.name)} (Clique seleciona • 2º clique arrasta • Duplo-clique abre)">
                 ${ownerDotHtml}
                 ${lockBadgeHtml}
                 ${hiddenBadgeHtml}
+                ${stackBadgeHtml}
+                ${hpBarHtml}
                 <span class="tt-token-hp">${badgeText}</span>
-                ${primaryImg ? `<img class="tt-token-img" src="${escapeHtmlText(primaryImg)}" alt="" data-token-id="${escapeHtmlText(t.id)}" data-fallback-paths="${escapedFallbacks}" data-fallback-idx="0" onload="handleTabletopTokenImgLoad(this)" onerror="handleTabletopTokenImgError(this)">` : ''}
+                ${primaryImg ? `<span class="tt-token-art-clip"><img class="tt-token-img" src="${escapeHtmlText(primaryImg)}" alt="" ${tokenImgFitStyle ? `style="${tokenImgFitStyle}"` : ''} data-token-id="${escapeHtmlText(t.id)}" data-fallback-paths="${escapedFallbacks}" data-fallback-idx="0" onload="handleTabletopTokenImgLoad(this)" onerror="handleTabletopTokenImgError(this)"></span>` : ''}
                 <span class="tt-token-initials" style="${primaryImg ? 'display:none;' : ''}">${escapeHtmlText(initials)}</span>
                 <span class="tt-token-label">${isTurnActive ? '⚔️ ' : ''}${escapeHtmlText(t.name)}</span>
             </div>
@@ -5549,6 +6292,7 @@ function renderTabletopModule() {
                     <button type="button" class="btn-mini" onclick="cancelFogPolygonDraft()">✕ Limpar Pontos</button>
                 ` : '<span style="font-size:11px; color:#c8cde0;">Arraste para desenhar retângulo. Use ✋ Mover para selecionar, redimensionar, girar, +/- pontos ou remover.</span>'}
                 <button type="button" class="btn-mini ${tabletopState.fogEnabled ? 'is-active' : ''}" onclick="toggleTabletopFogBase()">${tabletopState.fogEnabled ? '🌫️ Névoa ON' : '☀️ Névoa OFF'}</button>
+                <button type="button" class="btn-mini ${window.ttFogLockedForEdit ? 'is-active' : ''}" onclick="toggleTabletopFogLock()" title="Trava cliques na névoa ao sair do modo Névoa, evitando mover névoa ao arrastar tokens">${window.ttFogLockedForEdit ? '🔒 Névoa Travada' : '🔓 Névoa Livre'}</button>
                 <button type="button" class="btn-mini" onclick="saveCurrentFogToMapPreset()" title="Salvar todas as áreas de névoa atuais associadas a este mapa base">🌫️💾 Salvar Fog no Mapa</button>
                 ${curFogSaved ? `<button type="button" class="btn-mini" onclick="loadSavedFogFromMapPreset()" title="Restaurar névoa salva para este mapa">🌫️📥 Carregar Fog Salva</button>` : ''}
                 <button type="button" class="btn-save-primary" style="padding:3px 9px; font-size:11px;" onclick="setTabletopToolMode('move')">✋ Selecionar/Editar</button>
@@ -5598,7 +6342,7 @@ function renderTabletopModule() {
                         </div>
                     ` : ''}
                     <button type="button" id="tt-btn-drawer-toggle" class="btn-mini ${window.ttDrawerOpen ? 'is-active' : ''}" style="flex:0 0 auto; border-color:#d8b467;" onclick="toggleTokenDrawer()" title="Abrir gaveta scrollável de PJs, Monstros, NPCs, Itens, Ouro e Baús">📦 Gaveta (${visibleTokens.length})</button>
-                    <button type="button" class="btn-mini" style="flex:0 0 auto;" onclick="addActiveCharacterToTabletop()">🛡️ + Meu PJ</button>
+                    <button type="button" class="btn-mini" style="flex:0 0 auto;" onclick="addActiveCharacterToTabletop({ placeInteractive: true })">🛡️ + Meu PJ</button>
 
                     <!-- Ferramentas Táticas de VTT -->
                     <div style="display:flex; gap:3px; background:#18191f; padding:3px; border-radius:5px; border:1px solid #3c3e4a; flex-wrap:wrap;">
@@ -5619,6 +6363,7 @@ function renderTabletopModule() {
                             <button type="button" data-tt-tool="calibrate" class="vis-pill ${window.tabletopToolMode === 'calibrate' ? 'active-sighted' : ''}" onclick="setTabletopToolMode(window.tabletopToolMode==='calibrate'?'move':'calibrate')" title="Medir 1 quadrado do mapa para calibrar a grade">📐 Gradificar</button>
                             <button type="button" data-tt-tool="fog" class="vis-pill ${window.tabletopToolMode === 'fog' ? 'active-hidden' : ''}" onclick="setTabletopToolMode(window.tabletopToolMode==='fog'?'move':'fog')" title="Desenhar Névoa de Guerra (Retângulo ou Polígono)">🌫️ Névoa</button>
                             <button type="button" class="vis-pill" onclick="addDefaultFogCoverAll()" title="Cobrir mapa com Névoa">🌑 Cobrir</button>
+                            ${(tabletopState.fogEnabled && (tabletopState.fogRegions || []).length > 0) ? `<button type="button" class="vis-pill ${window.ttFogLockedForEdit ? 'active-studied' : ''}" onclick="toggleTabletopFogLock()" title="Trava/Destrava cliques na Névoa para mover tokens sob névoa com facilidade">${window.ttFogLockedForEdit ? '🔒 Fog' : '🔓 Fog'}</button>` : ''}
                         ` : ''}
                     </div>
 
@@ -5628,6 +6373,8 @@ function renderTabletopModule() {
                     <label style="display:flex; align-items:center; gap:4px; font-size:11px; color:#c2c6d6; cursor:${isGm ? 'pointer' : 'not-allowed'}; opacity:${isGm ? '1' : '0.55'};" title="${isGm ? 'Mestre: Grudar tokens nos quadrados da grade ao soltar' : 'Apenas o Mestre pode alterar o Snap da grade'}">
                         <input type="checkbox" id="tt-snap-checkbox" ${gmMetrics.snap ? 'checked' : ''} ${isGm ? '' : 'disabled'} onchange="toggleTabletopSnap(this.checked)"> Snap
                     </label>
+                    <button type="button" id="tt-btn-label-mode" class="btn-mini" onclick="setTabletopTokenLabelMode()" title="Alternar densidade de rótulos dos tokens (Compacto / Só Hover / Completo)">🏷️ ${({ compact: 'Compacto', hover: 'Só Hover', full: 'Completo' })[window.ttTokenLabelMode || 'compact'] || 'Compacto'}</button>
+                    <button type="button" id="tt-btn-map-quality" class="btn-mini" onclick="cycleTabletopMapQuality()" title="Alternar nitidez da imagem do mapa (Auto / Nítido / Pixel / Suave HD)">🖼️ ${({ auto: 'Auto', sharp: 'Nítido', pixel: 'Pixel/Crisp', hd: 'Suave HD' })[window.ttMapCrispMode || 'auto'] || 'Auto'}</button>
                     <button type="button" class="vis-pill ${window.tabletopCursorShareEnabled ? 'active-studied' : ''}" onclick="toggleTabletopCursorShare()" title="Mostrar sua mãozinha colorida no mapa para os outros jogadores">🖐️ Mãozinha</button>
                 </div>
                 <div id="tt-selection-bar-root">${buildSelectedControlBarHtml(isGm)}</div>
@@ -5644,15 +6391,16 @@ function renderTabletopModule() {
             <div id="tt-connected-players-root">${renderTabletopConnectedPlayersBarHtml()}</div>
 
             <div class="tabletop-stage-shell">
-                <div class="tabletop-board-viewport tool-${escapeHtmlText(window.tabletopToolMode || 'move')}" id="tabletop-viewport"
+                <div class="tabletop-board-viewport tool-${escapeHtmlText(window.tabletopToolMode || 'move')} ${window.pendingTokenPlacement ? 'is-placing-token' : ''}" id="tabletop-viewport"
                      onmousedown="onTabletopStageMouseDown(event)"
                      onwheel="onTabletopViewportWheel(event)"
                      onmousemove="onTabletopViewportMouseMove(event)"
                      onmouseleave="onTabletopViewportMouseLeave()"
                      oncontextmenu="return false;">
-                    <div class="tabletop-stage" id="tabletop-stage"
-                         style="width:${stageW}px; height:${stageH}px; ${stageBgStyle}"
+                    <div class="tabletop-stage ${isGm ? 'is-gm-board' : ''} tt-labels-${escapeHtmlText(window.ttTokenLabelMode || 'compact')} ${window.ttFogLockedForEdit ? 'tt-fog-locked' : ''} tool-${escapeHtmlText(window.tabletopToolMode || 'move')}" id="tabletop-stage"
+                         style="width:${stageW}px; height:${stageH}px;"
                          ondblclick="if(window.tabletopToolMode==='fog' && window.fogDrawShape==='polygon' && (window.fogPolygonDraft||[]).length>=3){ event.preventDefault(); commitFogPolygonDraft(); }">
+                        ${stageMapImgHtml}
                         <div id="tabletop-grid-overlay" class="tabletop-grid-overlay ${gmMetrics.enabled ? '' : 'is-hidden'}"
                              style="background-size:${gmMetrics.gx}px ${gmMetrics.gy}px; background-position:${gmMetrics.ox}px ${gmMetrics.oy}px;"></div>
                         ${aoeHtml}
@@ -5660,6 +6408,8 @@ function renderTabletopModule() {
                         ${tokensHtml}
                         ${textBoxesHtml}
                         ${fogHtml}
+                        <div id="tt-placement-ghost-layer">${typeof renderPlacementGhostHtml === 'function' ? renderPlacementGhostHtml() : ''}</div>
+                        <div id="tt-token-stack-picker"></div>
                         <svg id="tt-fog-poly-draft-svg" style="position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:47;"></svg>
                         <svg id="tabletop-ruler-svg" style="position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:40;"></svg>
                         <div id="tt-ruler-labels-layer" style="position:absolute; inset:0; pointer-events:none; z-index:45;"></div>
@@ -5667,6 +6417,7 @@ function renderTabletopModule() {
                         <div id="tt-pings-layer" class="tt-pings-layer"></div>
                     </div>
                 </div>
+                <div id="tt-placement-banner-root">${typeof renderPlacementBannerHtml === 'function' ? renderPlacementBannerHtml() : ''}</div>
                 <div id="tt-token-drawer-root">${renderTokenDrawerPanelHtml(isGm)}</div>
                 <div class="tt-gmaps-nav-cluster" title="Controles de câmera (ou use o scroll do mouse e arraste o mapa)">
                     <button type="button" class="tt-gmaps-nav-btn" onclick="zoomTabletop(1.18)" title="Aproximar Zoom">＋</button>
@@ -5701,12 +6452,18 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
         if (activeTag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) return;
         if (ev.key === 'Escape') {
             window.ttActiveInteraction = null;
+            if (typeof closeTokenStackPicker === 'function') closeTokenStackPicker();
             clearMyPersistentRuler(true);
-            if (Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
+            if (window.pendingTokenPlacement && typeof cancelPendingTokenPlacement === 'function') {
+                cancelPendingTokenPlacement();
+            } else if (Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
                 cancelFogPolygonDraft();
             } else if (window.tabletopToolMode !== 'move') {
                 setTabletopToolMode('move');
             }
+        } else if (ev.key === 'Enter' && window.pendingTokenPlacement && typeof placePendingTokenAtCenter === 'function') {
+            ev.preventDefault();
+            placePendingTokenAtCenter();
         } else if (ev.key === 'Enter' && window.tabletopToolMode === 'fog' && window.fogDrawShape === 'polygon' && (window.fogPolygonDraft || []).length >= 3) {
             ev.preventDefault();
             commitFogPolygonDraft();

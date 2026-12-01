@@ -727,6 +727,20 @@ function getTokenRenderImageCandidates(tok) {
 
     if (tok.imgSrc && !isStaleDataPath(tok.imgSrc)) push(tok.imgSrc);
 
+    if ((tok.category === 'character' || tok.type === 'pc') && tok.refId && typeof charactersData !== 'undefined' && Array.isArray(charactersData)) {
+        const ch = charactersData.find(c => c && c.id === tok.refId);
+        if (ch) {
+            if (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.resolveCharacterVisuals) {
+                const vis = CompendioCharMedia.resolveCharacterVisuals(ch);
+                if (vis.tokenSrc) push(vis.tokenSrc);
+            } else {
+                if (ch.tokenImg) push(ch.tokenImg);
+                if (ch.iconImg) push(ch.iconImg);
+                if (ch.splashArtImg) push(ch.splashArtImg);
+            }
+        }
+    }
+
     const cat = tok.category || (tok.type === 'npc' ? 'npcs' : (tok.type === 'item' ? 'items' : 'monsters'));
     if (cat && cat !== 'character' && (tok.itemKey || tok.name)) {
         const root = (typeof compendioData !== 'undefined' && compendioData) ? (compendioData[cat] || {}) : {};
@@ -1400,6 +1414,13 @@ function renderDynamicInitiativeTrackerHtml() {
                 `<span class="tt-init-cond">${escapeHtmlText(e.name)} (${e.turns}t)</span>`
             ).join('');
 
+            const linkedChar = card.charId && typeof charactersData !== 'undefined'
+                ? charactersData.find(ch => ch && ch.id === card.charId)
+                : null;
+            const avatarHtml = (linkedChar && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml && (linkedChar.iconImg || linkedChar.tokenImg || linkedChar.splashArtImg))
+                ? CompendioCharMedia.renderCharacterAvatarThumbHtml(linkedChar, 20, '🛡️', 'tt-init-avatar')
+                : '';
+
             return `
                 <div class="tt-init-row ${isCurrent ? 'is-active-turn' : ''} ${isDead ? 'is-down' : ''}" onclick="focusCombatantTokenOnTabletop(${safeId})" title="Clique para centralizar a câmera no Token deste combatente">
                     <div class="tt-init-order">
@@ -1408,6 +1429,7 @@ function renderDynamicInitiativeTrackerHtml() {
                     <div class="tt-init-main">
                         <div style="display:flex; align-items:center; gap:5px; min-width:0;">
                             <span class="player-color-dot" style="background:${escapeHtmlText(dotColor)};"></span>
+                            ${avatarHtml}
                             <span class="tt-init-name">${escapeHtmlText(card.name)}</span>
                         </div>
                         <div class="tt-init-hp-wrap">

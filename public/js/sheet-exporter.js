@@ -25,6 +25,14 @@
         }
         .export-canvas-root * {
             box-sizing: border-box;
+            animation: none !important;
+            transition: none !important;
+        }
+        .export-canvas-root .curio-rules-wrap,
+        .export-canvas-root .info-container {
+            animation: none !important;
+            opacity: 1 !important;
+            transform: none !important;
         }
         .export-canvas-root .display-foreground {
             position: static !important;
@@ -153,9 +161,8 @@
     let listenersBound = false;
 
     function notify(msg) {
-        if (typeof global.showToast === 'function') {
-            global.showToast(msg);
-        }
+        if (typeof showToast === 'function') showToast(msg);
+        else if (typeof global.showToast === 'function') global.showToast(msg);
     }
 
     function escapeHtml(str) {
@@ -167,7 +174,10 @@
     }
 
     function slugifySafe(raw) {
-        if (typeof global.slugify === 'function') {
+        if (typeof slugify === 'function') {
+            const s = slugify(raw);
+            if (s) return s;
+        } else if (typeof global.slugify === 'function') {
             const s = global.slugify(raw);
             if (s) return s;
         }
@@ -499,10 +509,18 @@
         for (let i = 0; i < clnImgs.length; i++) {
             const clnImg = clnImgs[i];
             const srcImg = srcImgs[i] || clnImg;
+            // Ignora imagens de fallback ocultas ou quebradas propositalmente (ex.: monster sem retrato custom)
+            if (srcImg.style?.display === 'none' || clnImg.style?.display === 'none') {
+                clnImg.remove();
+                continue;
+            }
             const rawAttr = clnImg.getAttribute('src') || '';
             const resolvedSrc = srcImg.currentSrc || srcImg.src || rawAttr;
+            if (!resolvedSrc && !rawAttr) {
+                clnImg.remove();
+                continue;
+            }
 
-            // Pular placeholders se já foram substituídos por badge visual
             const dataUri = await resolveImageAsDataUri(resolvedSrc || rawAttr, srcImg);
             if (dataUri) {
                 clnImg.setAttribute('src', dataUri);

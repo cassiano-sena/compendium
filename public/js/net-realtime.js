@@ -822,6 +822,30 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         const inter = (rawInter && (!rawInter.at || Date.now() - rawInter.at < 20000)) ? rawInter : null;
         if (rawInter && !inter) window.ttActiveInteraction = null;
 
+        if (d.type === 'CHARACTER_UPDATE' && d.character && d.character.id) {
+            if (!Array.isArray(charactersData)) charactersData = [];
+            const idx = charactersData.findIndex(c => c && c.id === d.character.id);
+            const updatedChar = idx >= 0
+                ? Object.assign({}, charactersData[idx], d.character)
+                : Object.assign({}, d.character);
+            if (idx >= 0) charactersData[idx] = updatedChar;
+            else charactersData.push(updatedChar);
+            if (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.ensureCharacterMediaFields) {
+                CompendioCharMedia.ensureCharacterMediaFields(updatedChar);
+            }
+            if (typeof saveLocalPersistence === 'function' && window.isHostClient === true) {
+                saveLocalPersistence();
+            }
+            const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+            if (!isTyping && activeModule === 'character' && typeof renderCharacterModule === 'function') {
+                renderCharacterModule();
+            } else if (activeModule === 'tabletop' && !inter) {
+                if (typeof refreshTabletopInitiativeWidget === 'function') refreshTabletopInitiativeWidget();
+                if (typeof renderTabletopModule === 'function' && window.ttDrawerOpen) updateTokenDrawerUI?.();
+            }
+            return;
+        }
+
         if (d.type === 'CHARACTERS_SYNC' && Array.isArray(d.characters)) {
             charactersData = d.characters;
             if (typeof saveLocalPersistence === 'function' && window.isHostClient === true) {
@@ -919,7 +943,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             const localIsGm = typeof isEffectiveGmUser === 'function' ? isEffectiveGmUser() : (window.isHostClient === true);
             if (!localIsGm && d.token.hiddenFromPlayers) {
                 tabletopState.tokens = tabletopState.tokens.filter(t => t.id !== d.token.id);
-                if (typeof window !== 'undefined' && window.selectedTabletopTokenId === d.token.id) window.selectedTabletopTokenId = null;
+                if (typeof selectedTabletopTokenId !== 'undefined' && selectedTabletopTokenId === d.token.id) selectedTabletopTokenId = null;
                 if (activeModule === 'tabletop' && !inter && typeof renderTabletopModule === 'function') renderTabletopModule();
                 return;
             }
@@ -931,7 +955,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         }
         if (d.type === 'TOKEN_DELETE' && d.tokenId) {
             tabletopState.tokens = tabletopState.tokens.filter(t => t.id !== d.tokenId);
-            if (typeof window !== 'undefined' && window.selectedTabletopTokenId === d.tokenId) window.selectedTabletopTokenId = null;
+            if (typeof selectedTabletopTokenId !== 'undefined' && selectedTabletopTokenId === d.tokenId) selectedTabletopTokenId = null;
             if (activeModule === 'tabletop' && !inter && typeof renderTabletopModule === 'function') renderTabletopModule();
             return;
         }

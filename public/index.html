@@ -1172,7 +1172,11 @@
                 localStorage.setItem(STORAGE_KEY_KNOWLEDGE, JSON.stringify(entityKnowledge));
                 localStorage.setItem(STORAGE_KEY_QUESTS, JSON.stringify(questsData));
                 localStorage.setItem(STORAGE_KEY_HITDICE, JSON.stringify(hitDiceData));
-                localStorage.setItem(STORAGE_KEY_FILES, JSON.stringify(virtualFiles));
+                try {
+                    localStorage.setItem(STORAGE_KEY_FILES, JSON.stringify(virtualFiles));
+                } catch (vfQuotaErr) {
+                    console.warn('virtualFiles excedeu cota do localStorage:', vfQuotaErr);
+                }
                 if (typeof CompendioWildMagic !== 'undefined' && isEffectiveGmUser()) {
                     CompendioWildMagic.saveLocalPersistence(false);
                 }
@@ -2248,7 +2252,12 @@
                 stats: { str: 15, dex: 13, con: 14, int: 10, wis: 12, cha: 8 },
                 inventory: '',
                 notes: '',
-                tokenImg: ''
+                splashArtImg: '',
+                splashArtFit: { zoom: 1, x: 50, y: 20, flipX: false },
+                iconImg: '',
+                iconFit: { zoom: 1, x: 50, y: 20, flipX: false },
+                tokenImg: '',
+                tokenFit: { zoom: 1, x: 50, y: 20, flipX: false, ringColor: '' }
             };
             if (window.isHostClient !== true && serverWritable && typeof submitApprovalRequest === 'function') {
                 await submitApprovalRequest('character_create', { character: newChar }, '⏳ Solicitação de criação de personagem enviada ao Host/Mestre!');
@@ -2654,20 +2663,20 @@
         /* =========================================================
            MÓDULO 3: TABLETOP UNIVERSAL (TUDO É FICHA E TUDO É TOKEN)
            ========================================================= */
-        function addActiveCharacterToTabletop() {
+        function addActiveCharacterToTabletop(opts = {}) {
             const ownChar = charactersData.find(c => c.ownerId === activePlayerId) || charactersData.find(c => c.id === activeCharacterId);
             if (!ownChar) {
                 openNewCharacterChoiceModal();
                 return;
             }
             const target = ownChar || charactersData[0];
-            if (target) sendCharacterToTabletop(target.id);
+            if (target) sendCharacterToTabletop(target.id, opts);
         }
 
         function addCatalogEntityToTabletop(selectVal) {
             if (!selectVal) return;
             const [cat, groupKey, itemKey, title] = selectVal.split('|');
-            spawnCompendiumEntityToken(cat, groupKey, itemKey, title);
+            spawnCompendiumEntityToken(cat, groupKey, itemKey, title, { placeInteractive: true });
         }
 
         async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle = '') {
@@ -3094,7 +3103,7 @@
             currentCategory = category;
 
             const rootItems = compendioData[category] || {};
-            if (groupKey && rootItems[groupKey] && rootItems[groupKey].children) {
+            if (groupKey && rootItems[groupKey]?.children?.[itemKey]) {
                 const parentView = { items: rootItems, listTitle: category, collection: rootItems, parentView: null, groupKey: '' };
                 const subItems = rootItems[groupKey].children;
                 renderList(subItems, rootItems[groupKey].title || groupKey, subItems, false, parentView, groupKey, '__SKIP_LOAD__');
@@ -3922,7 +3931,7 @@
                         ${effLvl === 'studied' ? `<button type="button" class="btn-action-bar" onclick="exportActiveCompendiumEntryJson()" title="Exportar esta ficha em formato .JSON">📤 Exportar .JSON</button>` : ''}
                         ${canExportVisual && typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('compendium') : ''}
                         ${isGm ? `
-                            <button type="button" class="btn-summon-card" onclick="spawnCompendiumEntityToken('${safeCat}', '${safeGrp}', '${safeKey}')" title="Transformar esta Ficha em um Token posicionado no mapa Tabletop">🎲 Enviar ao Tabletop (Token)</button>
+                            <button type="button" class="btn-summon-card" onclick="spawnCompendiumEntityToken('${safeCat}', '${safeGrp}', '${safeKey}', '', { placeInteractive: true })" title="Carregar este Token para clicar e posicionar no mapa Tabletop">🎲 Enviar ao Tabletop (Token)</button>
                             <button type="button" class="btn-action-bar" onclick="openStudioModal()">＋ Nova Página</button>
                             <button type="button" class="btn-action-bar" onclick="editActiveEntry()">✏️ Editar esta Página</button>
                             <button type="button" class="btn-action-bar danger" onclick="deleteActiveEntry()">🗑️ Excluir</button>
@@ -5932,7 +5941,12 @@
                     stats,
                     ...stats,
                     level: lvl,
+                    splashArtImg: j.img || '',
+                    splashArtFit: { zoom: 1, x: 50, y: 20, flipX: false },
+                    iconImg: j.img || '',
+                    iconFit: { zoom: 1, x: 50, y: 20, flipX: false },
                     tokenImg: j.prototypeToken?.texture?.src || j.img || '',
+                    tokenFit: { zoom: 1, x: 50, y: 20, flipX: false, ringColor: '' },
                     inventory: [weapons, equip, spells].filter(Boolean).join('\n\n'),
                     notes: [feats, details.biography?.value ? String(details.biography.value).replace(/<[^>]+>/g, ' ').trim() : ''].filter(Boolean).join('\n\n') || `Importado de ${fileName}`
                 };
@@ -5966,7 +5980,12 @@
                     stats,
                     ...stats,
                     level: totalLvl || 1,
+                    splashArtImg: j.decorations?.backdropAvatarUrl || j.decorations?.avatarUrl || j.avatarUrl || '',
+                    splashArtFit: { zoom: 1, x: 50, y: 20, flipX: false },
+                    iconImg: j.avatarUrl || '',
+                    iconFit: { zoom: 1, x: 50, y: 20, flipX: false },
                     tokenImg: j.avatarUrl || '',
+                    tokenFit: { zoom: 1, x: 50, y: 20, flipX: false, ringColor: '' },
                     inventory: Array.isArray(j.inventory) ? j.inventory.map(i => `• ${i.definition?.name || 'Item'} (x${i.quantity || 1})`).join('\n') : '',
                     notes: `Importado do D&D Beyond (${fileName})`
                 };
@@ -6009,7 +6028,12 @@
                 stats,
                 ...stats,
                 level: lvlVal,
+                splashArtImg: j.splashArtImg || j.customArt || j.img || '',
+                splashArtFit: j.splashArtFit || { zoom: 1, x: 50, y: 20, flipX: false },
+                iconImg: j.iconImg || '',
+                iconFit: j.iconFit || { zoom: 1, x: 50, y: 20, flipX: false },
                 tokenImg: j.tokenImg || j.customToken || '',
+                tokenFit: j.tokenFit || { zoom: 1, x: 50, y: 20, flipX: false, ringColor: '' },
                 inventory: [j.inventory, actionText].filter(Boolean).join('\n\n') || 'Sem equipamentos listados',
                 notes: [j.notes, traitText, Array.isArray(j.fluffEntries) ? j.fluffEntries.join('\n\n') : ''].filter(Boolean).join('\n\n') || `Importado de ${fileName}`
             };
@@ -6841,6 +6865,7 @@
     <script src="js/wild-magic.js"></script>
     <script src="js/sheet-exporter.js"></script>
     <script src="js/combat-sync.js"></script>
+    <script src="js/character-media.js"></script>
     <script src="js/character-vtt.js"></script>
     <script src="js/compendium-import-sync.js"></script>
     <script src="js/net-realtime.js"></script>
