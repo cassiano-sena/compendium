@@ -760,7 +760,10 @@
                                 renderTabletopModule();
                             }
                         } else if (msg.type === 'COMPENDIUM_SYNC' && msg.compendioData) {
-                            compendioData = msg.compendioData;
+                            if (typeof compendioData !== 'undefined' && compendioData && typeof compendioData === 'object') {
+                                Object.keys(compendioData).forEach(k => delete compendioData[k]);
+                                Object.assign(compendioData, msg.compendioData);
+                            }
                             if (msg.knowledge) entityKnowledge = msg.knowledge;
                             if (Array.isArray(msg.quests)) questsData = msg.quests;
                             if (Array.isArray(msg.hitDice)) hitDiceData = msg.hitDice;
@@ -1270,6 +1273,7 @@
                             ensureSafeInitialProfileForClient();
                         }
                         if (typeof updateSidebarIdentityAndRoomUI === 'function') updateSidebarIdentityAndRoomUI();
+                        if (typeof updateConnectedPlayersPresenceUI === 'function') updateConnectedPlayersPresenceUI();
                         return;
                     }
                 }

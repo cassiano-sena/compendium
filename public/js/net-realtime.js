@@ -607,6 +607,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                 ensureSafeInitialProfileForClient();
             }
             if (typeof updateSidebarIdentityAndRoomUI === 'function') updateSidebarIdentityAndRoomUI();
+            if (typeof updateConnectedPlayersPresenceUI === 'function') updateConnectedPlayersPresenceUI();
 
             tabletopState.networkMode = stData.sseReady ? 'lan-sse' : 'lan-poll';
             const meta = this._getClientMeta();
@@ -627,6 +628,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                     avatarEmoji: meta.senderAvatar,
                     passcode: meta.passcode
                 });
+                this._sseConnectedPlayerId = meta.senderId || '';
                 const es = new EventSource(`/api/events?${params.toString()}`);
                 this.sse = es;
 
@@ -776,6 +778,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                         if (Array.isArray(data.onlinePlayers)) window.onlinePlayersList = data.onlinePlayers;
                         if (typeof ensureSafeInitialProfileForClient === 'function') ensureSafeInitialProfileForClient();
                         if (typeof updateSidebarIdentityAndRoomUI === 'function') updateSidebarIdentityAndRoomUI();
+                        if (typeof updateConnectedPlayersPresenceUI === 'function') updateConnectedPlayersPresenceUI();
                         if (document.getElementById('multiplayer-room-backdrop')?.classList.contains('open') && typeof renderMultiplayerRoomModal === 'function') {
                             renderMultiplayerRoomModal(window._activeRoomTab || 'room');
                         }
@@ -853,6 +856,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                         if (d && d.room) window.onlineRoomConfig = d.room;
                         if (d && Array.isArray(d.onlinePlayers)) window.onlinePlayersList = d.onlinePlayers;
                         if (typeof updateSidebarIdentityAndRoomUI === 'function') updateSidebarIdentityAndRoomUI();
+                        if (typeof updateConnectedPlayersPresenceUI === 'function') updateConnectedPlayersPresenceUI();
                         if (d && d.session) {
                             const isFirstPoll = this.lastServerUpdatedAt === 0;
                             const hasHostLocalData = typeof this._hasLocalHostCampaignData === 'function' && this._hasLocalHostCampaignData();
@@ -892,6 +896,11 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             try {
                 const m = this._getClientMeta();
                 if (m.senderId && m.senderId !== 'gm-master') {
+                    // Se o SSE foi aberto antes do login (URL sem playerId), reconecta com a URL autenticada para sobreviver a auto-reconnects futuros
+                    if (tabletopState?.networkMode === 'lan-sse' && this.sse && this._sseConnectedPlayerId !== m.senderId) {
+                        this.connectRealtimeServer({ forceReconnect: true });
+                        return;
+                    }
                     const qs = new URLSearchParams({
                         clientId: m.clientId || '',
                         deviceId: m.deviceId || '',
@@ -1418,6 +1427,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             }
             const senderIsGm = (window.isHostClient === true) && activeP && activeP.role === 'gm';
             const payload = {
+                baseRevision: Number(this._lastServerRevision) || 0,
                 players: playersData,
                 characters: charactersData,
                 tabletop: tabletopState,

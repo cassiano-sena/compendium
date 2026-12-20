@@ -275,7 +275,10 @@
                 throw new Error(json.error || `HTTP ${res.status}`);
             }
             if (json.compendioData && typeof json.compendioData === 'object') {
-                compendioData = json.compendioData;
+                if (typeof compendioData !== 'undefined' && compendioData && typeof compendioData === 'object') {
+                    Object.keys(compendioData).forEach(k => delete compendioData[k]);
+                    Object.assign(compendioData, json.compendioData);
+                }
             }
             if (json.knowledge && typeof json.knowledge === 'object') {
                 entityKnowledge = json.knowledge;

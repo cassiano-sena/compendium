@@ -1541,6 +1541,7 @@ async function openMultiplayerRoomModal(tab = 'room') {
                     if (Array.isArray(stData.waitingRoom)) window.waitingRoomList = stData.waitingRoom;
                     if (Array.isArray(stData.pendingApprovals)) window.pendingApprovalsList = stData.pendingApprovals;
                     updateSidebarIdentityAndRoomUI();
+                    if (typeof updateConnectedPlayersPresenceUI === 'function') updateConnectedPlayersPresenceUI();
                 }
             } catch (e) {}
             if (!window._hostNetworkCache) {

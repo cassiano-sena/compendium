@@ -616,9 +616,56 @@ function sanitizeSessionForClient(isHost = false, requesterPlayerId = '', opts =
 
 // Clientes conectados via Server-Sent Events (SSE) para Multiplayer Real-Time (até 8+ jogadores)
 const sseClients = new Map();
+// Cache de identidade por clientId e deviceId para sobreviver a reconexões automáticas do EventSource
+const clientIdentityCache = new Map();
+// Fallback de presença HTTP (25s) para jogadores ativos cujo SSE sofreu piscada temporária
+const recentHttpPresence = new Map();
+// Proteção contra sobrescrita de alterações recentes de jogadores remotos durante full-sync do Host
+const recentRemoteCharMutations = new Map(); // charId -> { at, revision, ownerId }
+const recentRemoteLootMutations = new Map(); // tokenId -> { at, revision, removed, chestItems, chestGold, goldAmount }
 // Estado efêmero por cliente conectado (cursor "Mãozinha" + régua persistente por cliente)
 const ephemeralCursors = new Map();
 const ephemeralRulers = new Map();
+
+function rememberClientIdentity(clientId, deviceId, info) {
+    if (!info || !info.playerId) return;
+    const rec = {
+        playerId: String(info.playerId),
+        playerName: String(info.playerName || 'Jogador'),
+        role: String(info.role || 'player'),
+        color: String(info.color || '#d8b467'),
+        avatarEmoji: String(info.avatarEmoji || '🛡️'),
+        isHost: Boolean(info.isHost),
+        deviceId: String(deviceId || ''),
+        updatedAt: Date.now()
+    };
+    if (clientId) clientIdentityCache.set(String(clientId), rec);
+    if (!rec.isHost && deviceId) clientIdentityCache.set('dev:' + String(deviceId), rec);
+}
+
+function clearClientIdentityAndHttpPresence(targetCid = '', targetDid = '', targetPid = '') {
+    if (targetCid) {
+        clientIdentityCache.delete(String(targetCid));
+        recentHttpPresence.delete(String(targetCid));
+    }
+    if (targetDid) {
+        clientIdentityCache.delete('dev:' + String(targetDid));
+        for (const [k, v] of clientIdentityCache.entries()) {
+            if (v && v.deviceId === String(targetDid)) clientIdentityCache.delete(k);
+        }
+        for (const [k, v] of recentHttpPresence.entries()) {
+            if (v && v.deviceId === String(targetDid)) recentHttpPresence.delete(k);
+        }
+    }
+    if (targetPid) {
+        for (const [k, v] of clientIdentityCache.entries()) {
+            if (v && v.playerId === String(targetPid)) clientIdentityCache.delete(k);
+        }
+        for (const [k, v] of recentHttpPresence.entries()) {
+            if (v && v.playerId === String(targetPid)) recentHttpPresence.delete(k);
+        }
+    }
+}
 
 // Sala de espera completamente isolada + fila de aprovações do Host/Mestre (approvedDevices declarado acima)
 const waitingRoomQueue = new Map(); // deviceId -> { id, deviceId, ipHash, clientId, requestedName, note, joinedAt, expiresAt, lastSeenAt, status, reason, resolvedAt }
@@ -1058,21 +1105,48 @@ function resolvePendingApproval(requestId, decision, reason = '', resolvedBy = '
 }
 
 function getOnlinePlayersList() {
-    const list = [];
-    for (const c of sseClients.values()) {
-        list.push({
-            clientId: c.clientId,
-            deviceId: c.deviceId,
-            playerId: c.playerId,
-            playerName: c.playerName,
-            role: c.role || 'player',
-            color: c.color || '#d8b467',
-            avatarEmoji: c.avatarEmoji || '🎮',
-            isHost: Boolean(c.isHost),
-            connectedAt: c.connectedAt
-        });
+    const now = Date.now();
+    // Deduplica abas repetidas do mesmo dispositivo (ex.: Host com 2 abas ou jogador com 2 abas),
+    // preservando todos os dispositivos/jogadores distintos e incluindo presença HTTP recente (<=25s).
+    const dedup = new Map();
+    const pushEntry = (c, priority) => {
+        if (!c) return;
+        const key = c.isHost
+            ? 'host'
+            : (c.deviceId ? `dev:${c.deviceId}` : `cid:${c.clientId}`);
+        const prev = dedup.get(key);
+        if (!prev || priority > prev._prio || (priority === prev._prio && (c.connectedAt || 0) >= (prev.connectedAt || 0))) {
+            dedup.set(key, {
+                clientId: c.clientId,
+                deviceId: c.deviceId,
+                playerId: c.playerId,
+                playerName: c.playerName,
+                role: c.role || 'player',
+                color: c.color || '#d8b467',
+                avatarEmoji: c.avatarEmoji || '🎮',
+                isHost: Boolean(c.isHost),
+                connectedAt: c.connectedAt || now,
+                _prio: priority
+            });
+        }
+    };
+
+    for (const [cid, h] of recentHttpPresence.entries()) {
+        if (!h || (now - (h.lastSeenAt || 0)) > 25000) {
+            recentHttpPresence.delete(cid);
+            continue;
+        }
+        if (!h.isHost && sessionState.roomConfig.requireApproval !== false && h.deviceId && !isDeviceApproved(h.deviceId)) {
+            recentHttpPresence.delete(cid);
+            continue;
+        }
+        pushEntry(h, 1);
     }
-    return list;
+    for (const c of sseClients.values()) {
+        pushEntry(c, 2);
+    }
+
+    return Array.from(dedup.values()).map(({ _prio, ...rest }) => rest);
 }
 
 function countConnectedUniqueDevices(excludeDeviceId = null) {
@@ -1173,6 +1247,11 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
             } else if (delta.type === 'CHARACTER_UPDATE' && delta.character) {
                 outDelta = Object.assign({}, delta, {
                     character: sanitizeSingleCharacterForClient(delta.character, false, clientPid)
+                });
+            } else if (delta.type === 'CHARACTERS_SYNC' && Array.isArray(delta.characters)) {
+                // Segurança crítica: sempre sanitiza sub-fichas/PDFs bloqueados antes de enviar CHARACTERS_SYNC a jogadores remotos
+                outDelta = Object.assign({}, delta, {
+                    characters: sanitizeCharactersForClient(delta.characters, false, clientPid)
                 });
             } else if (delta.type === 'TEXTBOX_UPSERT' && delta.textBox) {
                 if (delta.textBox.hiddenFromPlayers) {
@@ -2078,6 +2157,12 @@ const server = http.createServer((req, res) => {
                     rc.isOpen = false;
                     approvedDevices.clear();
                     admittedSessionDevices.clear();
+                    for (const [k, v] of clientIdentityCache.entries()) {
+                        if (v && !v.isHost) clientIdentityCache.delete(k);
+                    }
+                    for (const [k, v] of recentHttpPresence.entries()) {
+                        if (v && !v.isHost) recentHttpPresence.delete(k);
+                    }
                     for (const [did] of waitingRoomQueue.entries()) {
                         notifyWaitingDevice(did, 'waiting_rejected', { status: 'rejected', reason: 'A sala online foi encerrada pelo Host.' }, true);
                     }
@@ -2101,6 +2186,7 @@ const server = http.createServer((req, res) => {
                     const targetCid = incoming.targetClientId;
                     const targetDid = incoming.targetDeviceId;
                     const reason = incoming.reason || 'Você foi desconectado da sala pelo Mestre.';
+                    clearClientIdentityAndHttpPresence(targetCid, targetDid, '');
                     if (targetDid) {
                         approvedDevices.delete(String(targetDid));
                         admittedSessionDevices.delete(String(targetDid));
@@ -2142,6 +2228,7 @@ const server = http.createServer((req, res) => {
                         bannedAt: Date.now()
                     };
                     rc.bannedEntries.push(banRecord);
+                    clearClientIdentityAndHttpPresence(targetCid, banRecord.deviceId, banRecord.playerId);
                     if (banRecord.deviceId) {
                         approvedDevices.delete(String(banRecord.deviceId));
                         admittedSessionDevices.delete(String(banRecord.deviceId));
@@ -2239,12 +2326,27 @@ const server = http.createServer((req, res) => {
         }
 
         // Segurança crítica: não-hosts nunca podem entrar como Mestre (GM) ou usar gm-master
+        let finalColor = color;
+        let finalAvatar = avatarEmoji;
         if (!isHost) {
             role = 'player';
             const matchedPl = (sessionState.players || []).find(p => p.id === playerId);
             if (!playerId || playerId === 'gm-master' || (matchedPl && matchedPl.role === 'gm')) {
                 playerId = '';
                 playerName = 'Aguardando Login';
+            }
+            // Se o EventSource reconectou automaticamente com URL antiga sem playerId, restaura a última identidade autenticada válida
+            if (!playerId) {
+                const cached = clientIdentityCache.get(String(clientId)) || (deviceId ? clientIdentityCache.get('dev:' + String(deviceId)) : null);
+                if (cached && cached.playerId && cached.playerId !== 'gm-master' && cached.role !== 'gm') {
+                    const validPl = (sessionState.players || []).find(p => p && p.id === cached.playerId && p.role !== 'gm');
+                    if (validPl) {
+                        playerId = validPl.id;
+                        playerName = validPl.name || cached.playerName || 'Jogador';
+                        finalColor = validPl.color || cached.color || color;
+                        finalAvatar = validPl.avatarEmoji || cached.avatarEmoji || avatarEmoji;
+                    }
+                }
             }
         }
 
@@ -2272,11 +2374,21 @@ const server = http.createServer((req, res) => {
             playerId,
             playerName,
             role,
-            color,
-            avatarEmoji,
+            color: finalColor,
+            avatarEmoji: finalAvatar,
             connectedAt: Date.now(),
             res
         });
+        if (playerId) {
+            rememberClientIdentity(clientId, deviceId || clientId, {
+                playerId,
+                playerName,
+                role,
+                color: finalColor,
+                avatarEmoji: finalAvatar,
+                isHost
+            });
+        }
 
         // Envia estado inicial ao conectar (sanitizando secrets para não-hosts)
         const initPlayerId = isHost ? 'gm-master' : resolveRequesterPlayerId(req, parsedUrl, isHost, playerId, deviceId, clientId);
@@ -2550,11 +2662,36 @@ const server = http.createServer((req, res) => {
                     }
                 }
 
-                // Atualiza presença se o cliente informou identidade/cor/avatar
+                // Atualiza presença + cache de identidade (mesmo se o SSE deste cliente estiver reconectando)
                 let presenceChanged = false;
+                const resolvedPostRole = incoming.senderRole ? (isHost ? incoming.senderRole : 'player') : (isHost ? 'gm' : 'player');
+                const resolvedPostPid = incoming.senderId ? (isHost ? incoming.senderId : senderId) : '';
+                if (senderClientId && resolvedPostPid) {
+                    const prevHttp = recentHttpPresence.get(senderClientId);
+                    recentHttpPresence.set(senderClientId, {
+                        clientId: senderClientId,
+                        deviceId: deviceId || senderClientId,
+                        isHost,
+                        playerId: resolvedPostPid,
+                        playerName: incoming.senderName || prevHttp?.playerName || 'Jogador',
+                        role: resolvedPostRole,
+                        color: incoming.senderColor || prevHttp?.color || '#d8b467',
+                        avatarEmoji: incoming.senderAvatar || prevHttp?.avatarEmoji || (isHost ? '👑' : '🛡️'),
+                        connectedAt: prevHttp?.connectedAt || Date.now(),
+                        lastSeenAt: Date.now()
+                    });
+                    rememberClientIdentity(senderClientId, deviceId || senderClientId, {
+                        playerId: resolvedPostPid,
+                        playerName: incoming.senderName || prevHttp?.playerName || 'Jogador',
+                        role: resolvedPostRole,
+                        color: incoming.senderColor || prevHttp?.color || '#d8b467',
+                        avatarEmoji: incoming.senderAvatar || prevHttp?.avatarEmoji || (isHost ? '👑' : '🛡️'),
+                        isHost
+                    });
+                }
                 if (senderClientId && sseClients.has(senderClientId)) {
                     const cl = sseClients.get(senderClientId);
-                    const nextPid = incoming.senderId ? (isHost ? incoming.senderId : senderId) : cl.playerId;
+                    const nextPid = resolvedPostPid || cl.playerId;
                     const nextName = incoming.senderName || cl.playerName;
                     const nextRole = incoming.senderRole ? (isHost ? incoming.senderRole : 'player') : cl.role;
                     const nextColor = incoming.senderColor || cl.color;
@@ -2845,6 +2982,15 @@ const server = http.createServer((req, res) => {
                             d.takenItem = taken;
                         }
                         d.updatedToken = { id: tok.id, chestItems: tok.chestItems, chestGold: tok.chestGold, locked: Boolean(tok.locked) };
+                        if (!isEffectiveGm) {
+                            recentRemoteLootMutations.set(tok.id, {
+                                at: now,
+                                revision: (Number(sessionState.revision) || 1) + 1,
+                                removed: false,
+                                chestItems: JSON.parse(JSON.stringify(tok.chestItems || [])),
+                                chestGold: tok.chestGold
+                            });
+                        }
                     } else if (d.type === 'GOLD_COLLECT' && d.tokenId) {
                         const idx = tt.tokens.findIndex(t => t.id === d.tokenId);
                         if (idx < 0) {
@@ -2869,6 +3015,14 @@ const server = http.createServer((req, res) => {
                         if (tok.goldAmount <= 0 && d.removeIfEmpty !== false) {
                             tt.tokens.splice(idx, 1);
                             d.removed = true;
+                        }
+                        if (!isEffectiveGm) {
+                            recentRemoteLootMutations.set(tok.id, {
+                                at: now,
+                                revision: (Number(sessionState.revision) || 1) + 1,
+                                removed: Boolean(d.removed),
+                                goldAmount: tok.goldAmount
+                            });
                         }
                     } else if (d.type === 'COMBAT_PATCH') {
                         if (!Array.isArray(sessionState.combatCards)) sessionState.combatCards = [];
@@ -2909,6 +3063,13 @@ const server = http.createServer((req, res) => {
                             sessionState.characters[idx] = d.character;
                         } else {
                             sessionState.characters.push(d.character);
+                        }
+                        if (!isEffectiveGm && d.character.id) {
+                            recentRemoteCharMutations.set(d.character.id, {
+                                at: now,
+                                revision: (Number(sessionState.revision) || 1) + 1,
+                                ownerId: senderId
+                            });
                         }
                     } else if (d.type === 'DICE_ROLL' && d.roll) {
                         sessionState.diceLog.push(d.roll);
@@ -2997,8 +3158,20 @@ const server = http.createServer((req, res) => {
                 }
                 if (Array.isArray(incoming.characters)) {
                     touchedChars = true;
+                    const nowMs = Date.now();
+                    const hostBaseRev = Number(incoming.baseRevision) || 0;
                     if (isEffectiveGm) {
-                        sessionState.characters = incoming.characters;
+                        // Evita que um full-sync defasado do Host sobrescreva edições recentes feitas por jogadores remotos
+                        const prevCharsById = new Map((sessionState.characters || []).map(c => [c.id, c]));
+                        sessionState.characters = incoming.characters.map(incC => {
+                            if (!incC || !incC.id) return incC;
+                            const mut = recentRemoteCharMutations.get(incC.id);
+                            if (mut && (nowMs - mut.at) < 15000 && hostBaseRev > 0 && hostBaseRev < mut.revision) {
+                                const srvChar = prevCharsById.get(incC.id);
+                                if (srvChar) return srvChar;
+                            }
+                            return incC;
+                        });
                     } else {
                         const existingById = new Map((sessionState.characters || []).map(c => [c.id, c]));
                         for (const incChar of incoming.characters) {
@@ -3024,6 +3197,11 @@ const server = http.createServer((req, res) => {
                         sessionState.characters = (sessionState.characters || []).map(cur => {
                             if (cur.ownerId === senderId && incMap.has(cur.id)) {
                                 const nxt = incMap.get(cur.id);
+                                recentRemoteCharMutations.set(cur.id, {
+                                    at: nowMs,
+                                    revision: (Number(sessionState.revision) || 1) + 1,
+                                    ownerId: senderId
+                                });
                                 return Object.assign({}, nxt, { ownerId: cur.ownerId, ownerName: cur.ownerName });
                             }
                             return cur;
@@ -3032,7 +3210,28 @@ const server = http.createServer((req, res) => {
                 }
                 if (isEffectiveGm && incoming.tabletop && typeof incoming.tabletop === 'object') {
                     touchedTabletop = true;
+                    const nowMs = Date.now();
+                    const hostBaseRev = Number(incoming.baseRevision) || 0;
                     sessionState.tabletop = incoming.tabletop;
+                    // Reaplica saques/coletas recentes de jogadores se o full-sync do Host tiver baseRevision anterior
+                    if (hostBaseRev > 0 && Array.isArray(sessionState.tabletop.tokens) && recentRemoteLootMutations.size > 0) {
+                        for (const [tid, mut] of recentRemoteLootMutations.entries()) {
+                            if ((nowMs - mut.at) >= 15000) {
+                                recentRemoteLootMutations.delete(tid);
+                                continue;
+                            }
+                            if (hostBaseRev < mut.revision) {
+                                const tIdx = sessionState.tabletop.tokens.findIndex(t => t && t.id === tid);
+                                if (mut.removed) {
+                                    if (tIdx >= 0) sessionState.tabletop.tokens.splice(tIdx, 1);
+                                } else if (tIdx >= 0) {
+                                    if (mut.chestItems !== undefined) sessionState.tabletop.tokens[tIdx].chestItems = mut.chestItems;
+                                    if (mut.chestGold !== undefined) sessionState.tabletop.tokens[tIdx].chestGold = mut.chestGold;
+                                    if (mut.goldAmount !== undefined) sessionState.tabletop.tokens[tIdx].goldAmount = mut.goldAmount;
+                                }
+                            }
+                        }
+                    }
                     if (sessionState.tabletop.snapToGrid !== undefined) {
                         sessionState.tabletop.gridSnap = Boolean(sessionState.tabletop.snapToGrid);
                     } else if (sessionState.tabletop.gridSnap !== undefined) {
