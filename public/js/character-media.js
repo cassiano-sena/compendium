@@ -54,6 +54,14 @@
         try { if (typeof combatCards !== 'undefined' && Array.isArray(combatCards)) return combatCards; } catch (e) {}
         return Array.isArray(global.combatCards) ? global.combatCards : [];
     }
+    function _getCompendio() {
+        try { if (typeof compendioData !== 'undefined' && compendioData) return compendioData; } catch (e) {}
+        return global.compendioData || null;
+    }
+    function _getVirtualFiles() {
+        try { if (typeof virtualFiles !== 'undefined' && virtualFiles) return virtualFiles; } catch (e) {}
+        return global.virtualFiles || {};
+    }
     function _getActiveModule() {
         try { if (typeof activeModule !== 'undefined') return activeModule; } catch (e) {}
         return global.activeModule;
@@ -62,10 +70,37 @@
         try { if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter) return CompendioNetAdapter; } catch (e) {}
         return global.CompendioNetAdapter || null;
     }
+    function _isGmNow() {
+        try { if (typeof isEffectiveGmUser === 'function') return Boolean(isEffectiveGmUser()); } catch (e) {}
+        if (typeof global.isEffectiveGmUser === 'function') return Boolean(global.isEffectiveGmUser());
+        return global.isHostClient === true;
+    }
     function _canAccessSheet(c) {
         if (typeof canAccessFullCharacterSheet === 'function') return canAccessFullCharacterSheet(c);
         if (typeof global.canAccessFullCharacterSheet === 'function') return global.canAccessFullCharacterSheet(c);
         return true;
+    }
+    function _canControlEntity(ownerId) {
+        const net = _getNet();
+        if (net && typeof net.canControlEntity === 'function') return Boolean(net.canControlEntity(ownerId));
+        if (_isGmNow()) return true;
+        return false;
+    }
+    function _findCatalogRecord(cat, groupKey, itemKey) {
+        const root = _getCompendio()?.[cat];
+        if (!root || !itemKey) return null;
+        if (groupKey && root[groupKey]?.children?.[itemKey]) {
+            return { entry: root[groupKey].children[itemKey], collection: root[groupKey].children, groupKey, itemKey };
+        }
+        if (root[itemKey] && !root[itemKey].children) {
+            return { entry: root[itemKey], collection: root, groupKey: '', itemKey };
+        }
+        for (const [gk, val] of Object.entries(root)) {
+            if (val && val.children && val.children[itemKey]) {
+                return { entry: val.children[itemKey], collection: val.children, groupKey: gk, itemKey };
+            }
+        }
+        return null;
     }
     function _getOwnerColor(ownerId) {
         if (!ownerId) return '#d8b467';
@@ -210,6 +245,11 @@
 
     function _optimizeRasterDataUrlIfHuge(rawDataUrl, maxSpan, origMime = 'image/png') {
         return new Promise((resolve) => {
+            // Nunca re-codificar GIF via canvas, pois destruiria a animação transformando-o em PNG estático
+            if (!rawDataUrl || /^data:image\/gif/i.test(rawDataUrl) || /gif/i.test(String(origMime || ''))) {
+                resolve(rawDataUrl);
+                return;
+            }
             if (typeof global.Image === 'undefined' || typeof document === 'undefined') {
                 resolve(rawDataUrl);
                 return;
@@ -250,7 +290,8 @@
     }
 
     /**
-     * Converts any imported image file (SVG, PNG, JPG, WebP, GIF) into an optimized data URI.
+     * Converts any imported image file (SVG, PNG, JPG, WebP, GIF) into a data URI,
+     * preserving animated GIF and vector SVG formats verbatim.
      */
     async function processUploadedCharacterImageFile(file, kind = 'token') {
         if (!file) return '';
@@ -264,6 +305,9 @@
             return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgText)}`;
         }
         const rawDataUrl = await _readFileAsDataUrl(file);
+        if (type.includes('gif') || name.endsWith('.gif') || /^data:image\/gif/i.test(rawDataUrl)) {
+            return rawDataUrl.replace(/^data:(?:application\/octet-stream|);base64,/i, 'data:image/gif;base64,');
+        }
         const cap = SLOT_META[kind]?.maxCanvasSpan || 1024;
         return _optimizeRasterDataUrlIfHuge(rawDataUrl, cap, type || 'image/png');
     }
@@ -407,6 +451,68 @@
         return backdrop;
     }
 
+    function isGifSrc(src) {
+        const s = String(src || '').trim();
+        return /^data:image\/gif/i.test(s) || /\.gif(?:[?#]|$)/i.test(s);
+    }
+
+    function _resolveCatalogTokenCandidatesForEntry(cat, groupKey, itemKey, entry, loadedJson = null) {
+        const vf = _getVirtualFiles();
+        const customTok = loadedJson?.customToken || entry?.customToken || '';
+        const list = [];
+        if (customTok) list.push(vf[customTok] || customTok);
+        if (typeof global.buildCompendiumTokenImageCandidates === 'function') {
+            const inlineHtml = (entry?.inlineContent && /<[a-z]/i.test(entry.inlineContent)) ? entry.inlineContent : '';
+            const built = global.buildCompendiumTokenImageCandidates(entry || {}, loadedJson, {
+                category: cat,
+                groupKey: groupKey || '',
+                itemKey: itemKey || '',
+                htmlContent: inlineHtml
+            });
+            if (Array.isArray(built?.token)) built.token.forEach(p => { if (!list.includes(p)) list.push(p); });
+        }
+        return list.map(p => vf[p] || p).filter(Boolean);
+    }
+
+    async function _saveTokenFitToCompendiumEntry(cat, groupKey, itemKey, imgUrl, fitObj, opts = {}) {
+        const rec = _findCatalogRecord(cat, groupKey, itemKey);
+        if (!rec || !rec.entry) return false;
+        const entry = rec.entry;
+        const normFit = normalizeMediaFit(fitObj, 'token');
+        const cleanImg = String(imgUrl || '').trim();
+        if (cleanImg) entry.customToken = cleanImg;
+        else if (opts.clearCustomImg) delete entry.customToken;
+        entry.customTokenFit = normFit;
+
+        const isJsonEntry = String(entry.tipo || '').toLowerCase() === 'json' || /\.json$/i.test(String(entry.path || ''));
+        if (isJsonEntry && entry.inlineContent) {
+            try {
+                const parsed = JSON.parse(String(entry.inlineContent).replace(/^\uFEFF/, '').trim());
+                if (cleanImg) {
+                    parsed.hasToken = true;
+                    parsed.customToken = cleanImg;
+                } else if (opts.clearCustomImg) {
+                    delete parsed.customToken;
+                }
+                parsed.customTokenFit = normFit;
+                entry.inlineContent = JSON.stringify(parsed, null, 2);
+                const ctx = typeof activeItemContext !== 'undefined' ? activeItemContext : global.activeItemContext;
+                if (ctx && ctx.key === itemKey) {
+                    ctx.loadedJson = parsed;
+                }
+            } catch (e) {}
+        }
+        _saveAll();
+        const net = _getNet();
+        if (net && typeof net.broadcastCompendium === 'function') {
+            net.broadcastCompendium();
+        }
+        if (opts.persistDisk && _isGmNow() && typeof global.persistToDiskIfAvailable === 'function') {
+            try { await global.persistToDiskIfAvailable([]); } catch (e) {}
+        }
+        return true;
+    }
+
     function openCharacterMediaStudioModal(charId, initialTab = 'splash') {
         const c = _getChars().find(x => x && x.id === charId);
         if (!c) {
@@ -419,6 +525,7 @@
         }
         ensureCharacterMediaFields(c);
         studioDraft = {
+            mode: 'character',
             charId: c.id,
             charName: c.name,
             tab: SLOT_META[initialTab] ? initialTab : 'splash',
@@ -426,6 +533,119 @@
                 splash: { img: c.splashArtImg || '', fit: Object.assign({}, c.splashArtFit) },
                 icon: { img: c.iconImg || '', fit: Object.assign({}, c.iconFit) },
                 token: { img: c.tokenImg || '', fit: Object.assign({}, c.tokenFit) }
+            }
+        };
+        const backdrop = _ensureModalBackdropExists();
+        renderCharacterMediaStudioModal();
+        if (backdrop) backdrop.classList.add('open');
+    }
+
+    async function openTokenStudio(tokenId) {
+        const tt = _getTabletop();
+        const tok = tt && Array.isArray(tt.tokens)
+            ? tt.tokens.find(t => t && String(t.id) === String(tokenId))
+            : null;
+        if (!tok) {
+            _notify('⚠️ Token não encontrado na mesa.');
+            return;
+        }
+        if (!_isGmNow() && !_canControlEntity(tok.ownerId)) {
+            _notify('🔒 Apenas o Mestre ou o dono deste token podem ajustá-lo.');
+            return;
+        }
+        if (tok.type === 'pc' && tok.refId && _getChars().some(c => c && c.id === tok.refId)) {
+            openCharacterMediaStudioModal(tok.refId, 'token');
+            return;
+        }
+
+        let currentImg = String(tok.imgSrc || '').trim();
+        let catEntry = null;
+        if (!currentImg && tok.category && tok.itemKey) {
+            catEntry = _findCatalogRecord(tok.category, tok.groupKey || '', tok.itemKey)?.entry || null;
+            const cands = _resolveCatalogTokenCandidatesForEntry(tok.category, tok.groupKey || '', tok.itemKey, catEntry);
+            if (typeof global.resolveBestTokenImageSrc === 'function' && cands.length) {
+                try { currentImg = await global.resolveBestTokenImageSrc(cands); } catch (e) {}
+            } else if (cands.length) {
+                currentImg = cands[0];
+            }
+        }
+        if (!catEntry && tok.category && tok.itemKey) {
+            catEntry = _findCatalogRecord(tok.category, tok.groupKey || '', tok.itemKey)?.entry || null;
+        }
+
+        const siblingCount = (tt.tokens || []).filter(t =>
+            t && t.id !== tok.id && (
+                (tok.category && tok.itemKey && t.category === tok.category && t.itemKey === tok.itemKey) ||
+                (!tok.itemKey && t.name === tok.name && t.type === tok.type)
+            )
+        ).length;
+
+        const baseFit = tok.imgFit || catEntry?.customTokenFit || null;
+        studioDraft = {
+            mode: 'tabletop-token',
+            tokenId: tok.id,
+            charName: tok.name || 'Token',
+            category: tok.category || '',
+            groupKey: tok.groupKey || '',
+            itemKey: tok.itemKey || '',
+            tokenType: tok.type || 'monster',
+            siblingCount,
+            applyToSimilar: false,
+            saveDefaultToCatalog: false,
+            tab: 'token',
+            slots: {
+                splash: { img: '', fit: normalizeMediaFit(null, 'splash') },
+                icon: { img: '', fit: normalizeMediaFit(null, 'icon') },
+                token: { img: currentImg, fit: normalizeMediaFit(baseFit, 'token') }
+            }
+        };
+        const backdrop = _ensureModalBackdropExists();
+        renderCharacterMediaStudioModal();
+        if (backdrop) backdrop.classList.add('open');
+    }
+
+    async function openEntryTokenStudio(category, groupKey = '', itemKey = '') {
+        if (!_isGmNow()) {
+            _notify('🔒 Apenas o Mestre pode personalizar o token padrão no Compêndio.');
+            return;
+        }
+        const rec = _findCatalogRecord(category, groupKey, itemKey);
+        if (!rec || !rec.entry) {
+            _notify('⚠️ Registro não encontrado no Compêndio.');
+            return;
+        }
+        const entry = rec.entry;
+        const ctx = typeof activeItemContext !== 'undefined' ? activeItemContext : global.activeItemContext;
+        const loadedJson = (ctx && ctx.key === itemKey && ctx.loadedJson) ? ctx.loadedJson : null;
+        let currentImg = String(loadedJson?.customToken || entry.customToken || '').trim();
+        const vf = _getVirtualFiles();
+        if (currentImg && vf[currentImg]) currentImg = vf[currentImg];
+        if (!currentImg) {
+            const cands = _resolveCatalogTokenCandidatesForEntry(category, rec.groupKey, itemKey, entry, loadedJson);
+            if (typeof global.resolveBestTokenImageSrc === 'function' && cands.length) {
+                try { currentImg = await global.resolveBestTokenImageSrc(cands); } catch (e) {}
+            } else if (cands.length) {
+                currentImg = cands[0];
+            }
+        }
+        const tt = _getTabletop();
+        const liveMatches = (tt && Array.isArray(tt.tokens))
+            ? tt.tokens.filter(t => t && t.category === category && t.itemKey === itemKey).length
+            : 0;
+        const baseFit = loadedJson?.customTokenFit || entry.customTokenFit || null;
+        studioDraft = {
+            mode: 'compendium-entry',
+            charName: loadedJson?.name || entry.title || itemKey,
+            category,
+            groupKey: rec.groupKey,
+            itemKey,
+            liveMatches,
+            applyToSimilar: liveMatches > 0,
+            tab: 'token',
+            slots: {
+                splash: { img: '', fit: normalizeMediaFit(null, 'splash') },
+                icon: { img: '', fit: normalizeMediaFit(null, 'icon') },
+                token: { img: currentImg, fit: normalizeMediaFit(baseFit, 'token') }
             }
         };
         const backdrop = _ensureModalBackdropExists();
@@ -513,6 +733,10 @@
             _notify('⚠️ Importe ou informe uma imagem primeiro.');
             return;
         }
+        if (isGifSrc(slot.img)) {
+            _notify('🎞️ Este token é um GIF animado! Para manter a animação, use os controles de Zoom/Posição e clique em Salvar diretamente.');
+            return;
+        }
         try {
             const pngUrl = await bakeAdjustedCropToPngDataUrl(slot.img, slot.fit, tab);
             slot.img = pngUrl;
@@ -526,8 +750,133 @@
         }
     }
 
-    function saveCharacterMediaStudio() {
+    async function restoreDefaultTokenInStudio() {
+        if (!studioDraft || studioDraft.mode === 'character') return;
+        studioDraft.slots.token.img = '';
+        studioDraft.slots.token.fit = normalizeMediaFit(null, 'token');
+        studioDraft.clearCustomImg = true;
+        if (studioDraft.category && studioDraft.itemKey) {
+            const rec = _findCatalogRecord(studioDraft.category, studioDraft.groupKey || '', studioDraft.itemKey);
+            if (rec?.entry) {
+                const cloneEntry = Object.assign({}, rec.entry);
+                delete cloneEntry.customToken;
+                const cands = _resolveCatalogTokenCandidatesForEntry(studioDraft.category, rec.groupKey, studioDraft.itemKey, cloneEntry, null);
+                if (typeof global.resolveBestTokenImageSrc === 'function' && cands.length) {
+                    try {
+                        const orig = await global.resolveBestTokenImageSrc(cands);
+                        if (orig) studioDraft.slots.token.img = orig;
+                    } catch (e) {}
+                } else if (cands.length) {
+                    studioDraft.slots.token.img = cands[0];
+                }
+            }
+        }
+        renderCharacterMediaStudioModal();
+        _notify('↺ Token restaurado para a arte e enquadramento padrão!');
+    }
+
+    function setStudioOption(field, value) {
         if (!studioDraft) return;
+        studioDraft[field] = value;
+    }
+
+    async function saveCharacterMediaStudio() {
+        if (!studioDraft) return;
+        const mode = studioDraft.mode || 'character';
+
+        if (mode === 'tabletop-token') {
+            const tt = _getTabletop();
+            const tok = tt && Array.isArray(tt.tokens)
+                ? tt.tokens.find(t => t && String(t.id) === String(studioDraft.tokenId))
+                : null;
+            if (!tok) return closeCharacterMediaStudio();
+
+            const nextImg = String(studioDraft.slots.token.img || '').trim();
+            const nextFit = normalizeMediaFit(studioDraft.slots.token.fit, 'token');
+            const net = _getNet();
+            const affectedTokens = [tok];
+            if (studioDraft.applyToSimilar && tt && Array.isArray(tt.tokens)) {
+                tt.tokens.forEach(peer => {
+                    if (!peer || peer.id === tok.id) return;
+                    const sameEntity = (tok.category && tok.itemKey && peer.category === tok.category && peer.itemKey === tok.itemKey)
+                        || (!tok.itemKey && peer.name === tok.name && peer.type === tok.type);
+                    if (sameEntity) affectedTokens.push(peer);
+                });
+            }
+
+            affectedTokens.forEach(targetTok => {
+                targetTok.imgSrc = nextImg;
+                targetTok.imgFit = Object.assign({}, nextFit);
+                const cards = _getCombatCards();
+                if (Array.isArray(cards)) {
+                    cards.forEach(card => {
+                        if (card && card.tokenId && String(card.tokenId) === String(targetTok.id)) {
+                            card.iconImg = nextImg;
+                            card.iconFit = Object.assign({}, nextFit);
+                        }
+                    });
+                }
+            });
+
+            if (studioDraft.saveDefaultToCatalog && tok.category && tok.itemKey && _isGmNow()) {
+                await _saveTokenFitToCompendiumEntry(tok.category, tok.groupKey || '', tok.itemKey, nextImg, nextFit, {
+                    clearCustomImg: Boolean(studioDraft.clearCustomImg && !nextImg),
+                    persistDisk: true
+                });
+            } else {
+                _saveAll();
+            }
+
+            if (net && typeof net.broadcastTokenDelta === 'function') {
+                affectedTokens.forEach(targetTok => net.broadcastTokenDelta('upsert', targetTok));
+            }
+            const label = tok.name || 'Token';
+            closeCharacterMediaStudio();
+            if (_getActiveModule() === 'tabletop' && typeof global.renderTabletopModule === 'function') {
+                global.renderTabletopModule();
+            }
+            if (typeof global.refreshTabletopInitiativeWidget === 'function') global.refreshTabletopInitiativeWidget();
+            _notify(`🪙 Token de "${label}" ajustado${affectedTokens.length > 1 ? ` (${affectedTokens.length} na mesa)` : ''}!`);
+            return;
+        }
+
+        if (mode === 'compendium-entry') {
+            const nextImg = String(studioDraft.slots.token.img || '').trim();
+            const nextFit = normalizeMediaFit(studioDraft.slots.token.fit, 'token');
+            await _saveTokenFitToCompendiumEntry(studioDraft.category, studioDraft.groupKey || '', studioDraft.itemKey, nextImg, nextFit, {
+                clearCustomImg: Boolean(studioDraft.clearCustomImg && !nextImg),
+                persistDisk: true
+            });
+            if (studioDraft.applyToSimilar) {
+                const tt = _getTabletop();
+                const net = _getNet();
+                if (tt && Array.isArray(tt.tokens)) {
+                    tt.tokens.forEach(t => {
+                        if (t && t.category === studioDraft.category && t.itemKey === studioDraft.itemKey) {
+                            if (nextImg) t.imgSrc = nextImg;
+                            t.imgFit = Object.assign({}, nextFit);
+                            if (net && typeof net.broadcastTokenDelta === 'function') {
+                                net.broadcastTokenDelta('upsert', t);
+                            }
+                        }
+                    });
+                }
+                _saveAll();
+            }
+            const label = studioDraft.charName || studioDraft.itemKey;
+            closeCharacterMediaStudio();
+            if (_getActiveModule() === 'compendium' && typeof global.activeItemContext !== 'undefined') {
+                const ctx = typeof activeItemContext !== 'undefined' ? activeItemContext : global.activeItemContext;
+                if (ctx && ctx.key === studioDraft.itemKey && typeof global.loadItem === 'function') {
+                    global.loadItem(ctx.key, null, ctx.collection, ctx.groupKey);
+                }
+            } else if (_getActiveModule() === 'tabletop' && typeof global.renderTabletopModule === 'function') {
+                global.renderTabletopModule();
+            }
+            _notify(`🪙 Token padrão de "${label}" atualizado no Compêndio!`);
+            return;
+        }
+
         const c = _getChars().find(x => x && x.id === studioDraft.charId);
         if (!c) return closeCharacterMediaStudio();
         ensureCharacterMediaFields(c);
@@ -614,38 +963,71 @@
     function renderCharacterMediaStudioModal() {
         const container = document.getElementById('char-media-studio-content');
         if (!container || !studioDraft) return;
-        const tab = studioDraft.tab;
+        const mode = studioDraft.mode || 'character';
+        const isCharMode = mode === 'character';
+        const tab = isCharMode ? studioDraft.tab : 'token';
+        studioDraft.tab = tab;
         const meta = SLOT_META[tab];
         const slot = studioDraft.slots[tab];
         const f = normalizeMediaFit(slot.fit, tab);
         const frameClass = tab === 'splash' ? 'is-splash' : (tab === 'icon' ? 'is-icon' : 'is-token');
         const ringStyle = (tab === 'token' && f.ringColor) ? `border-color:${_esc(f.ringColor)}; box-shadow:0 0 18px ${_esc(f.ringColor)}88;` : '';
+        const slotIsGif = isGifSrc(slot.img);
 
-        const cObj = _getChars().find(x => x && x.id === studioDraft.charId);
-        const defaultOwnerColor = cObj ? _getOwnerColor(cObj.ownerId) : '#d8b467';
+        const cObj = isCharMode ? _getChars().find(x => x && x.id === studioDraft.charId) : null;
+        const defaultOwnerColor = cObj ? _getOwnerColor(cObj.ownerId) : (mode !== 'character' ? '#d8b467' : '#d8b467');
 
         const copyButtons = [];
-        if (tab !== 'splash' && studioDraft.slots.splash.img) {
-            copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('splash')">📋 Usar Splash Art</button>`);
-        }
-        if (tab !== 'icon' && studioDraft.slots.icon.img) {
-            copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('icon')">📋 Usar Ícone</button>`);
-        }
-        if (tab !== 'token' && studioDraft.slots.token.img) {
-            copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('token')">📋 Usar Token</button>`);
+        if (isCharMode) {
+            if (tab !== 'splash' && studioDraft.slots.splash.img) {
+                copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('splash')">📋 Usar Splash Art</button>`);
+            }
+            if (tab !== 'icon' && studioDraft.slots.icon.img) {
+                copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('icon')">📋 Usar Ícone</button>`);
+            }
+            if (tab !== 'token' && studioDraft.slots.token.img) {
+                copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.copySlot('token')">📋 Usar Token</button>`);
+            }
+        } else {
+            copyButtons.push(`<button type="button" class="btn-mini" onclick="CompendioCharMedia.restoreDefaultToken()">↺ Restaurar Padrão</button>`);
         }
 
-        container.innerHTML = `
-            <div class="studio-header">
-                <h2>🎨 Aparência de ${_esc(studioDraft.charName)} — Splash Art, Ícone &amp; Token</h2>
-                <button class="btn-close-modal" type="button" onclick="CompendioCharMedia.closeStudio()">✕</button>
-            </div>
-            <div class="char-studio-body">
-                <div class="char-studio-tabs">
+        const headerTitle = isCharMode
+            ? `🎨 Aparência de ${_esc(studioDraft.charName)} — Splash Art, Ícone &amp; Token`
+            : `🪙 Ajeitar Token de ${_esc(studioDraft.charName)}`;
+
+        const tabsBarHtml = isCharMode
+            ? `<div class="char-studio-tabs">
                     <button type="button" class="${tab === 'splash' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioCharMedia.setTab('splash')">🖼️ Splash Art ${studioDraft.slots.splash.img ? '✓' : ''}</button>
                     <button type="button" class="${tab === 'icon' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioCharMedia.setTab('icon')">🔰 Ícone / Avatar ${studioDraft.slots.icon.img ? '✓' : ''}</button>
                     <button type="button" class="${tab === 'token' ? 'btn-save-primary' : 'btn-action-bar'}" onclick="CompendioCharMedia.setTab('token')">🪙 Token de Mesa ${studioDraft.slots.token.img ? '✓' : ''}</button>
-                </div>
+               </div>`
+            : `<div style="font-size:11.5px; color:#b8bdd0; margin-bottom:10px;">
+                    Ajuste enquadramento, zoom, espelhamento, borda ou envie PNG/JPG/WebP/<strong>GIF animado</strong>/SVG para este ${mode === 'compendium-entry' ? 'registro do Compêndio' : 'token'}.
+               </div>`;
+
+        const extraScopeChecksHtml = (() => {
+            if (isCharMode) return '';
+            const items = [];
+            if (mode === 'tabletop-token' && studioDraft.siblingCount > 0) {
+                items.push(`<label style="display:flex; align-items:center; gap:5px; font-size:11.5px; color:#f2cf83; cursor:pointer;"><input type="checkbox" ${studioDraft.applyToSimilar ? 'checked' : ''} onchange="CompendioCharMedia.setOption('applyToSimilar', this.checked)"> Aplicar também aos outros ${studioDraft.siblingCount} token(s) de "${_esc(studioDraft.charName)}" na mesa</label>`);
+            }
+            if (mode === 'tabletop-token' && _isGmNow() && studioDraft.category && studioDraft.itemKey) {
+                items.push(`<label style="display:flex; align-items:center; gap:5px; font-size:11.5px; color:#8df596; cursor:pointer;"><input type="checkbox" ${studioDraft.saveDefaultToCatalog ? 'checked' : ''} onchange="CompendioCharMedia.setOption('saveDefaultToCatalog', this.checked)"> Salvar como Token Padrão no Compêndio</label>`);
+            }
+            if (mode === 'compendium-entry' && studioDraft.liveMatches > 0) {
+                items.push(`<label style="display:flex; align-items:center; gap:5px; font-size:11.5px; color:#f2cf83; cursor:pointer;"><input type="checkbox" ${studioDraft.applyToSimilar ? 'checked' : ''} onchange="CompendioCharMedia.setOption('applyToSimilar', this.checked)"> Atualizar os ${studioDraft.liveMatches} token(s) ativos na mesa agora</label>`);
+            }
+            return items.length ? `<div style="display:flex; flex-direction:column; gap:5px; margin-top:8px; padding-top:8px; border-top:1px solid #2e3140;">${items.join('')}</div>` : '';
+        })();
+
+        container.innerHTML = `
+            <div class="studio-header">
+                <h2>${headerTitle}</h2>
+                <button class="btn-close-modal" type="button" onclick="CompendioCharMedia.closeStudio()">✕</button>
+            </div>
+            <div class="char-studio-body">
+                ${tabsBarHtml}
 
                 <div class="char-studio-grid">
                     <!-- Coluna Esquerda: Preview Interativo -->
@@ -667,7 +1049,7 @@
                             </div>
                         </div>
                         <div style="font-size:11px; color:#a4a9be; text-align:center; margin-top:6px;">
-                            ${slot.img ? '🖱️ Arraste a imagem para enquadrar · Scroll para Zoom' : meta.aspectLabel}
+                            ${slot.img ? `🖱️ Arraste a imagem para enquadrar · Scroll para Zoom${slotIsGif ? ' · 🎞️ GIF Animado preservado' : ''}` : meta.aspectLabel}
                         </div>
                     </div>
 
@@ -675,14 +1057,14 @@
                     <div class="char-studio-controls-col">
                         <div class="form-section" style="margin-bottom:10px;">
                             <h3 class="form-section-title">1. Importar ou Vincular Imagem</h3>
-                            <input type="file" id="char-studio-file-input" accept="image/*,.svg" style="display:none;" onchange="CompendioCharMedia.handleFileUpload(this)">
+                            <input type="file" id="char-studio-file-input" accept="image/*,.gif,.svg" style="display:none;" onchange="CompendioCharMedia.handleFileUpload(this)">
                             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
-                                <button type="button" class="btn-summon-card" onclick="document.getElementById('char-studio-file-input').click()">📂 Importar do PC (.PNG / .JPG / .WebP / .SVG)</button>
+                                <button type="button" class="btn-summon-card" onclick="document.getElementById('char-studio-file-input').click()">📂 Importar do PC (.PNG / .JPG / .WebP / .GIF / .SVG)</button>
                                 ${copyButtons.join('')}
                             </div>
                             <label style="font-size:11px; color:#b8bdd0; display:block; margin-bottom:3px;">Ou URL / caminho local (ex: ./npc/heroi.png ou https://...):</label>
                             <div style="display:flex; gap:6px;">
-                                <input type="text" class="form-control" style="flex:1; font-size:12px;" value="${_esc(slot.img.startsWith('data:') ? '' : slot.img)}" placeholder="${slot.img.startsWith('data:') ? 'Imagem embutida (arquivo importado)' : 'https://... ou ./pasta/imagem.png'}" onchange="CompendioCharMedia.updateField('img', this.value); CompendioCharMedia.renderStudio();">
+                                <input type="text" class="form-control" style="flex:1; font-size:12px;" value="${_esc(slot.img.startsWith('data:') ? '' : slot.img)}" placeholder="${slot.img.startsWith('data:') ? (slotIsGif ? 'GIF animado embutido (preservado)' : 'Imagem embutida (arquivo importado)') : 'https://... ou ./pasta/imagem.png'}" onchange="CompendioCharMedia.updateField('img', this.value); CompendioCharMedia.renderStudio();">
                                 ${slot.img ? `<button type="button" class="btn-mini danger" onclick="CompendioCharMedia.clearSlotImage()" title="Remover imagem deste slot">🗑️</button>` : ''}
                             </div>
                         </div>
@@ -709,21 +1091,22 @@
                                     <label style="display:flex; align-items:center; gap:5px; font-size:12px;">
                                         🎨 Borda do Token:
                                         <input type="color" value="${_esc(f.ringColor || defaultOwnerColor)}" style="width:26px; height:22px; padding:0; border:none; background:none; cursor:pointer;" onchange="CompendioCharMedia.updateField('ringColor', this.value)">
-                                        ${f.ringColor ? `<button type="button" class="btn-mini" onclick="CompendioCharMedia.updateField('ringColor', ''); CompendioCharMedia.renderStudio();">Cor da Conta</button>` : ''}
+                                        ${f.ringColor ? `<button type="button" class="btn-mini" onclick="CompendioCharMedia.updateField('ringColor', ''); CompendioCharMedia.renderStudio();">Padrão</button>` : ''}
                                     </label>
                                 ` : ''}
                             </div>
                             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
                                 <button type="button" class="btn-mini" onclick="CompendioCharMedia.resetFit()">↺ Centralizar Ajuste</button>
-                                ${slot.img ? `<button type="button" class="btn-mini" onclick="CompendioCharMedia.bakeCrop()" title="Gera um arquivo PNG leve já recortado no zoom e posição atuais">✂️ Fixar Recorte em PNG</button>` : ''}
+                                ${(slot.img && !slotIsGif) ? `<button type="button" class="btn-mini" onclick="CompendioCharMedia.bakeCrop()" title="Gera um arquivo PNG leve já recortado no zoom e posição atuais">✂️ Fixar Recorte em PNG</button>` : ''}
                             </div>
+                            ${extraScopeChecksHtml}
                         </div>
                     </div>
                 </div>
 
                 <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:12px; border-top:1px solid #353848; padding-top:10px;">
                     <button type="button" class="btn-action-bar" onclick="CompendioCharMedia.closeStudio()">Cancelar</button>
-                    <button type="button" class="btn-save-primary" onclick="CompendioCharMedia.saveStudio()">✓ Salvar &amp; Aplicar na Ficha e Mesa</button>
+                    <button type="button" class="btn-save-primary" onclick="CompendioCharMedia.saveStudio()">✓ Salvar &amp; Aplicar</button>
                 </div>
             </div>
         `;
@@ -778,7 +1161,7 @@
                     <div class="char-showcase-splash-col">
                         ${splashTile}
                         <div class="char-slot-actions" data-export-hide="1">
-                            <input type="file" id="char-quick-splash-${_esc(c.id)}" accept="image/*,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'splash', this)">
+                            <input type="file" id="char-quick-splash-${_esc(c.id)}" accept="image/*,.gif,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'splash', this)">
                             <button type="button" class="btn-mini" onclick="document.getElementById('char-quick-splash-${_esc(c.id)}').click()">📥 Splash</button>
                             <button type="button" class="btn-mini" onclick="CompendioCharMedia.openStudio(${safeId}, 'splash')">🎛️ Ajustar</button>
                         </div>
@@ -790,7 +1173,7 @@
                                 <strong style="color:#f2cf83; font-size:12px;">🔰 Ícone / Avatar</strong>
                                 <div style="font-size:10.5px; color:#9da3b8;">Lista, cabeçalho e Iniciativa</div>
                                 <div class="char-slot-actions" data-export-hide="1" style="margin-top:5px;">
-                                    <input type="file" id="char-quick-icon-${_esc(c.id)}" accept="image/*,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'icon', this)">
+                                    <input type="file" id="char-quick-icon-${_esc(c.id)}" accept="image/*,.gif,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'icon', this)">
                                     <button type="button" class="btn-mini" onclick="document.getElementById('char-quick-icon-${_esc(c.id)}').click()">📥 Importar</button>
                                     <button type="button" class="btn-mini" onclick="CompendioCharMedia.openStudio(${safeId}, 'icon')">🎛️ Ajustar</button>
                                 </div>
@@ -802,7 +1185,7 @@
                                 <strong style="color:#f2cf83; font-size:12px;">🪙 Token de Mesa</strong>
                                 <div style="font-size:10.5px; color:#9da3b8;">Peça do Tabletop &amp; anel de cor</div>
                                 <div class="char-slot-actions" data-export-hide="1" style="margin-top:5px;">
-                                    <input type="file" id="char-quick-token-${_esc(c.id)}" accept="image/*,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'token', this)">
+                                    <input type="file" id="char-quick-token-${_esc(c.id)}" accept="image/*,.gif,.svg" style="display:none;" onchange="CompendioCharMedia.quickUpload(${safeId}, 'token', this)">
                                     <button type="button" class="btn-mini" onclick="document.getElementById('char-quick-token-${_esc(c.id)}').click()">📥 Importar</button>
                                     <button type="button" class="btn-mini" onclick="CompendioCharMedia.openStudio(${safeId}, 'token')">🎛️ Ajustar</button>
                                 </div>
@@ -841,6 +1224,7 @@
 
     global.CompendioCharMedia = {
         SLOT_META,
+        isGifSrc,
         normalizeMediaFit,
         ensureCharacterMediaFields,
         resolveCharacterVisuals,
@@ -850,9 +1234,13 @@
         bakeAdjustedCropToPngDataUrl,
         quickUpload: quickUploadCharacterSlot,
         openStudio: openCharacterMediaStudioModal,
+        openTokenStudio,
+        openEntryTokenStudio,
         closeStudio: closeCharacterMediaStudio,
         renderStudio: renderCharacterMediaStudioModal,
         setTab: setMediaStudioTab,
+        setOption: setStudioOption,
+        restoreDefaultToken: restoreDefaultTokenInStudio,
         updateField: updateMediaStudioSlotField,
         resetFit: resetMediaStudioSlotFit,
         clearSlotImage: clearMediaStudioSlotImage,

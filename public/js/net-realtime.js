@@ -88,13 +88,18 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter._handleServerRejection = function(status, data, opts = {}) {
         if (!data) return;
-        if (data.approvalRequired || data.waiting) {
+        if (data.waiting === true) {
+            if (window.isHostClient === true) return;
             window.entryApproved = false;
             if (this.sse) {
                 try { this.sse.close(); } catch (e) {}
                 this.sse = null;
             }
             if (typeof enterWaitingRoomFlow === 'function') enterWaitingRoomFlow(data);
+            return;
+        }
+        if (data.approvalRequired) {
+            if (typeof showToast === 'function' && data.error) showToast('⏳ ' + data.error);
             return;
         }
         if (data.gmBlocked || data.accountRequired) {
@@ -119,7 +124,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         if (!serverWritable) return null;
         const deltaType = extraBody?.delta?.type;
         const isEphemeral = Boolean(
-            deltaType && ['CURSOR_MOVE', 'RULER_UPDATE', 'RULER_CLEAR', 'CLIENT_EPHEMERAL_CLEAR', 'PRESENCE_UPDATE'].includes(deltaType)
+            deltaType && ['CURSOR_MOVE', 'RULER_UPDATE', 'RULER_CLEAR', 'CLIENT_EPHEMERAL_CLEAR', 'PRESENCE_UPDATE', 'STUDY_REQUEST'].includes(deltaType)
         );
         const execPost = async () => {
             try {
@@ -153,9 +158,10 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         if (extraBody && (extraBody.tabletop || (deltaType && /^(TOKEN_|SHAPE_|FOG_|TEXTBOX_|DRAWING_|TABLETOP_)/.test(deltaType))) && window.isHostClient === true) {
             this._lastHostLocalTabletopMutationAt = Date.now();
         }
+        const wasIdle = (this._inFlightNonEphemeralCount || 0) === 0;
         this._inFlightNonEphemeralCount = (this._inFlightNonEphemeralCount || 0) + 1;
         const prev = this._writeQueue || Promise.resolve();
-        const task = prev.catch(() => null).then(() => execPost()).finally(() => {
+        const task = (wasIdle ? execPost() : prev.catch(() => null).then(() => execPost())).finally(() => {
             this._inFlightNonEphemeralCount = Math.max(0, (this._inFlightNonEphemeralCount || 1) - 1);
         });
         this._writeQueue = task.catch(() => null);
@@ -244,8 +250,17 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             const isGmNow = typeof isEffectiveGmUser === 'function'
                 ? isEffectiveGmUser()
                 : Boolean(getActivePlayer()?.role === 'gm' && window.isHostClient !== false);
-            if (isGmNow && typeof showToast === 'function') {
-                showToast(`🖐️ ${msg.playerName || 'Jogador'} pediu para ESTUDAR: "${msg.entityTitle || msg.entityKey}"`);
+            if (isGmNow) {
+                if (typeof window.enqueueIncomingStudyRequest === 'function') {
+                    window.enqueueIncomingStudyRequest(msg);
+                }
+                if (typeof showToast === 'function') {
+                    const aspectTxt = Array.isArray(msg.aspectLabels) && msg.aspectLabels.length
+                        ? ` [${msg.aspectLabels.join(', ')}]`
+                        : '';
+                    const rollTxt = msg.rollSummary ? ` (${msg.rollSummary})` : '';
+                    showToast(`🖐️ ${msg.playerName || 'Jogador'} pediu para ESTUDAR${aspectTxt}: "${msg.entityTitle || msg.entityKey}"${rollTxt}`);
+                }
             }
         }
     };
@@ -318,7 +333,12 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             }
         }
         if (Array.isArray(sess.characters) && (!window.isHostClient || sess.hostInitialized !== false || sess.characters.length > 0)) {
-            charactersData = sess.characters;
+            charactersData = sess.characters.map(ch => {
+                if (typeof CompendioSheetVault !== 'undefined' && CompendioSheetVault.ensureCharacterSheets) {
+                    return CompendioSheetVault.ensureCharacterSheets(ch);
+                }
+                return ch;
+            });
             if (!isTyping && activeModule === 'character') renderCharacterModule();
         }
         if (!hostProtectAuthority && sess.tabletop && typeof sess.tabletop === 'object' && Array.isArray(sess.tabletop.tokens)) {
@@ -403,7 +423,10 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             const curCatJson = this._lastCatalogJson || (typeof compendioData !== 'undefined' ? JSON.stringify(compendioData) : '');
             if (nextCatJson !== curCatJson) {
                 this._lastCatalogJson = nextCatJson;
-                compendioData = sess.compendioData;
+                if (typeof compendioData !== 'undefined' && compendioData && typeof compendioData === 'object') {
+                    Object.keys(compendioData).forEach(k => delete compendioData[k]);
+                    Object.assign(compendioData, sess.compendioData);
+                }
                 catalogChanged = true;
             } else {
                 this._lastCatalogJson = nextCatJson;
@@ -439,8 +462,16 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             const isGmNow = typeof isEffectiveGmUser === 'function'
                 ? isEffectiveGmUser()
                 : Boolean(getActivePlayer()?.role === 'gm' && window.isHostClient !== false);
-            if (isGmNow && typeof showToast === 'function') {
-                showToast(`🖐️ ${sess.lastStudyRequest.playerName || 'Jogador'} pediu para ESTUDAR: "${sess.lastStudyRequest.entityTitle || sess.lastStudyRequest.entityKey}"`);
+            if (isGmNow) {
+                if (typeof window.enqueueIncomingStudyRequest === 'function') {
+                    window.enqueueIncomingStudyRequest(sess.lastStudyRequest);
+                }
+                if (typeof showToast === 'function') {
+                    const aspectTxt = Array.isArray(sess.lastStudyRequest.aspectLabels) && sess.lastStudyRequest.aspectLabels.length
+                        ? ` [${sess.lastStudyRequest.aspectLabels.join(', ')}]`
+                        : '';
+                    showToast(`🖐️ ${sess.lastStudyRequest.playerName || 'Jogador'} pediu para ESTUDAR${aspectTxt}: "${sess.lastStudyRequest.entityTitle || sess.lastStudyRequest.entityKey}"`);
+                }
             }
         }
 
@@ -813,6 +844,26 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter.sendPresenceUpdate = async function() {
         await this.postSessionPayload({ delta: { type: 'PRESENCE_UPDATE' } });
+        if (window.isHostClient !== true && serverWritable) {
+            try {
+                const m = this._getClientMeta();
+                if (m.senderId && m.senderId !== 'gm-master') {
+                    const qs = new URLSearchParams({
+                        clientId: m.clientId || '',
+                        deviceId: m.deviceId || '',
+                        playerId: m.senderId || '',
+                        passcode: m.passcode || ''
+                    });
+                    const r = await fetch(`/api/session?${qs.toString()}`, { cache: 'no-store' });
+                    if (r.ok) {
+                        const d = await r.json().catch(() => null);
+                        if (d && d.session) {
+                            this.applyServerSessionSnapshot(d.session, { senderId: 'server', fromPresenceRefresh: true });
+                        }
+                    }
+                }
+            } catch (e) {}
+        }
     };
 
     CompendioNetAdapter.applyIncomingDelta = function(d, data = {}) {
@@ -832,6 +883,9 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             else charactersData.push(updatedChar);
             if (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.ensureCharacterMediaFields) {
                 CompendioCharMedia.ensureCharacterMediaFields(updatedChar);
+            }
+            if (typeof CompendioSheetVault !== 'undefined' && CompendioSheetVault.ensureCharacterSheets) {
+                CompendioSheetVault.ensureCharacterSheets(updatedChar);
             }
             if (typeof saveLocalPersistence === 'function' && window.isHostClient === true) {
                 saveLocalPersistence();
@@ -874,6 +928,13 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             if (d.id) this._lastStudyReqId = d.id;
             this.handleIncomingRealtimeMessage({
                 type: 'STUDY_REQUEST',
+                id: d.id || d.requestId || '',
+                requestId: d.requestId || d.id || '',
+                tokenId: d.tokenId || '',
+                aspects: Array.isArray(d.aspects) ? d.aspects : ['full'],
+                aspectLabels: Array.isArray(d.aspectLabels) ? d.aspectLabels : [],
+                rollSummary: d.rollSummary || '',
+                note: d.note || '',
                 entityKey: d.entityKey,
                 entityTitle: d.entityTitle,
                 playerId: d.playerId || data.senderId,

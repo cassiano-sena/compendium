@@ -2213,6 +2213,7 @@ async function retryWaitingRoomJoin() {
 }
 
 async function enterWaitingRoomFlow() {
+    if (window.isHostClient === true) return;
     window._waitingRoomActive = true;
     window.entryApproved = false;
     if (typeof document !== 'undefined' && document.body) {

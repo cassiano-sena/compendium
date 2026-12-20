@@ -532,6 +532,17 @@
         border-radius: 99px;
         transition: width 0.15s ease;
     }
+    .tt-token-hp-temp-fill {
+        position: absolute;
+        top: 0;
+        left: 0;
+        height: 100%;
+        border-radius: 99px;
+        background: linear-gradient(90deg, rgba(56, 189, 248, 0.88) 0%, rgba(125, 211, 252, 0.96) 100%);
+        box-shadow: 0 0 6px rgba(56, 189, 248, 0.85);
+        pointer-events: none;
+        transition: width 0.15s ease;
+    }
     .tt-token-label {
         position: absolute;
         bottom: -17px;
@@ -1504,7 +1515,7 @@
     .calc-op { background: #222329; color: var(--accent-gold-hover); }
     .card-dmg-heal-row {
         display: grid;
-        grid-template-columns: 1fr 1fr;
+        grid-template-columns: 1fr 1fr 1fr;
         gap: 4px;
     }
     .btn-card-dmg {
@@ -1521,6 +1532,16 @@
         background: linear-gradient(180deg, #28542b 0%, #153017 100%);
         color: #fff;
         border: 2px outset #49854d;
+        border-radius: 4px;
+        padding: 4px;
+        font-size: 11px;
+        font-weight: bold;
+        cursor: pointer;
+    }
+    .btn-card-temp {
+        background: linear-gradient(180deg, #1b5c78 0%, #0e3447 100%);
+        color: #e0f7ff;
+        border: 2px outset #3ea6cf;
         border-radius: 4px;
         padding: 4px;
         font-size: 11px;
@@ -2795,6 +2816,7 @@ body.streamer-hide-secrets .nav-item[data-cat="session"]:hover {
 }
 
 .tt-init-hp-bar {
+    position: relative;
     width: 48px;
     height: 4px;
     background: #2b2e3d;
@@ -2805,6 +2827,16 @@ body.streamer-hide-secrets .nav-item[data-cat="session"]:hover {
 
 .tt-init-hp-fill {
     height: 100%;
+    transition: width 0.2s;
+}
+
+.tt-init-hp-temp-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    background: rgba(79, 195, 247, 0.9);
+    border-radius: 3px;
     transition: width 0.2s;
 }
 
@@ -4383,4 +4415,110 @@ body.remote-locked-preauth #btn-expand-main-sidebar {
     .char-studio-grid {
         grid-template-columns: 1fr;
     }
+}
+
+/* === Multi-Fichas, PDF Viewer & Controle de Compartilhamento === */
+.multisheet-vault-box {
+    border-color: rgba(216, 180, 103, 0.45);
+    background: linear-gradient(180deg, rgba(28, 30, 42, 0.92), rgba(20, 22, 30, 0.96));
+}
+
+.subsheet-tabs-row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.subsheet-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 6px;
+    border: 1px solid #3f4254;
+    background: #1a1c25;
+    color: #cfd3e2;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+}
+
+.subsheet-tab-btn:hover {
+    border-color: #d8b467;
+    color: #fff;
+}
+
+.subsheet-tab-btn.active {
+    background: rgba(216, 180, 103, 0.18);
+    border-color: #e6c87a;
+    color: #ffe39e;
+    box-shadow: 0 0 0 1px rgba(230, 200, 122, 0.25);
+}
+
+.subsheet-active-body {
+    border: 1px solid #353848;
+    border-radius: 8px;
+    background: #12131a;
+    padding: 10px;
+}
+
+.pdf-viewer-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #2b2e3c;
+}
+
+.pdf-viewer-frame-wrap {
+    width: 100%;
+    border-radius: 6px;
+    overflow: hidden;
+    border: 1px solid #3c3e4d;
+    background: #0d0e13;
+}
+
+.pdf-viewer-frame {
+    width: 100%;
+    border: none;
+    display: block;
+    background: #1a1c22;
+}
+
+.pdf-fallback-box {
+    background: #161821;
+    border: 1px solid #343746;
+    border-radius: 6px;
+    padding: 10px 12px;
+    word-break: break-word;
+}
+
+.sheet-lock-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #242632;
+    border: 1px solid #45495e;
+    color: #c8ccd9;
+}
+
+.sheet-lock-badge.locked {
+    background: rgba(231, 76, 60, 0.14);
+    border-color: rgba(231, 76, 60, 0.55);
+    color: #ffaba2;
+}
+
+.sheet-lock-badge.shared {
+    background: rgba(79, 195, 247, 0.14);
+    border-color: rgba(79, 195, 247, 0.55);
+    color: #9be0ff;
 }

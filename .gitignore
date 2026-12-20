@@ -24,3 +24,5 @@ Desktop.ini
 *~
 *.pem
 *.key
+
+.session-sheets/

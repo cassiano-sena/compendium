@@ -31,8 +31,11 @@ const MIME_TYPES = {
     '.ico': 'image/x-icon',
     '.mp3': 'audio/mpeg',
     '.ogg': 'audio/ogg',
-    '.opus': 'audio/ogg'
+    '.opus': 'audio/ogg',
+    '.pdf': 'application/pdf'
 };
+
+const SHEETS_STORAGE_DIR = path.join(__dirname, '.session-sheets');
 
 function safePublicPath(relPath) {
     const cleanRel = String(relPath || '').replace(/^\.?[\\/]+/, '');
@@ -343,19 +346,153 @@ function sanitizeRoomForClient(isHost = false, isEntryApproved = true) {
     return base;
 }
 
-function sanitizeTabletopForRemote(tt) {
+function resolveRequesterPlayerId(req, parsedUrl, isHost, explicitPlayerId = '', deviceId = '', clientId = '') {
+    if (isHost) return 'gm-master';
+    const rawPid = String(
+        explicitPlayerId
+        || parsedUrl?.searchParams?.get('playerId')
+        || req?.headers?.['x-player-id']
+        || ''
+    ).trim();
+    if (rawPid && rawPid !== 'gm-master') {
+        const matched = (sessionState.players || []).find(p => p && p.id === rawPid);
+        if (matched && matched.role !== 'gm') return matched.id;
+    }
+    if (clientId && sseClients.has(clientId)) {
+        const cl = sseClients.get(clientId);
+        if (cl && !cl.isHost && cl.playerId && cl.playerId !== 'gm-master' && cl.role !== 'gm') {
+            return cl.playerId;
+        }
+    }
+    if (deviceId) {
+        for (const cl of sseClients.values()) {
+            if (cl && cl.deviceId === deviceId && !cl.isHost && cl.playerId && cl.playerId !== 'gm-master' && cl.role !== 'gm') {
+                return cl.playerId;
+            }
+        }
+    }
+    return '';
+}
+
+function canServerPlayerSeeTokenAspect(tok, aspect = 'hp', requesterPlayerId = '', knowledge = sessionState.knowledge) {
+    if (!tok || typeof tok !== 'object') return false;
+    if (tok.type === 'pc') return true;
+    if (requesterPlayerId && tok.ownerId && tok.ownerId === requesterPlayerId) return true;
+    if (tok.revealStatsToPlayers === true && (aspect === 'hp' || aspect === 'ac' || aspect === 'stats')) return true;
+    if (tok.studiedAspects && typeof tok.studiedAspects === 'object') {
+        const gList = Array.isArray(tok.studiedAspects.global) ? tok.studiedAspects.global : [];
+        if (gList.includes('full') || gList.includes(aspect)) return true;
+        if (requesterPlayerId && tok.studiedAspects.players && Array.isArray(tok.studiedAspects.players[requesterPlayerId])) {
+            const pList = tok.studiedAspects.players[requesterPlayerId];
+            if (pList.includes('full') || pList.includes(aspect)) return true;
+        }
+    }
+    const cat = tok.compendiumRef?.category || tok.category || '';
+    const key = tok.compendiumRef?.itemKey || tok.compendiumRef?.key || tok.itemKey || '';
+    if (cat && key && knowledge && typeof knowledge === 'object') {
+        const rec = knowledge[`${cat}:${key}`];
+        if (rec && typeof rec === 'object') {
+            const pLvl = requesterPlayerId && rec.playerLevels ? rec.playerLevels[requesterPlayerId] : '';
+            const effLvl = pLvl || rec.globalLevel || 'hidden';
+            if (effLvl === 'studied' && (aspect === 'hp' || aspect === 'ac' || aspect === 'stats' || aspect === 'actions' || aspect === 'full')) {
+                return true;
+            }
+            const gAsp = Array.isArray(rec.globalAspects) ? rec.globalAspects : [];
+            if (gAsp.includes('full') || gAsp.includes(aspect)) return true;
+            if (requesterPlayerId && rec.playerAspects && Array.isArray(rec.playerAspects[requesterPlayerId])) {
+                const pAsp = rec.playerAspects[requesterPlayerId];
+                if (pAsp.includes('full') || pAsp.includes(aspect)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+function sanitizeSingleTokenForRemote(tok, requesterPlayerId = '', knowledge = sessionState.knowledge) {
+    if (!tok || tok.hiddenFromPlayers) return null;
+    const copy = Object.assign({}, tok);
+    if (copy.type === 'chest' && !copy.revealItemCountToPlayers && copy.locked) {
+        copy.chestItems = [];
+    }
+    if (copy.studyCache && typeof copy.studyCache === 'object') {
+        const safeCache = {};
+        for (const [k, v] of Object.entries(copy.studyCache)) {
+            if (canServerPlayerSeeTokenAspect(tok, k, requesterPlayerId, knowledge)) {
+                safeCache[k] = v;
+            }
+        }
+        copy.studyCache = safeCache;
+    }
+    if (copy.studyNotes && typeof copy.studyNotes === 'object') {
+        const safeNotes = {};
+        if (copy.studyNotes.items && canServerPlayerSeeTokenAspect(tok, 'items', requesterPlayerId, knowledge)) {
+            safeNotes.items = copy.studyNotes.items;
+        }
+        const canGeneral = ['hp', 'ac', 'items', 'actions', 'stats', 'full'].some(a =>
+            canServerPlayerSeeTokenAspect(tok, a, requesterPlayerId, knowledge)
+        );
+        if (copy.studyNotes.general && canGeneral) {
+            safeNotes.general = copy.studyNotes.general;
+        }
+        copy.studyNotes = safeNotes;
+    }
+    return copy;
+}
+
+function canServerPlayerViewCharSheet(charObj, sheetObj, isHost = false, reqPlayerId = '') {
+    if (isHost) return true;
+    if (!charObj || typeof charObj !== 'object') return false;
+    if (reqPlayerId && charObj.ownerId && charObj.ownerId === reqPlayerId) return true;
+    const charSharedToMe = Boolean(charObj.sharedWithAll)
+        || (Boolean(reqPlayerId) && Array.isArray(charObj.sharedWith) && charObj.sharedWith.includes(reqPlayerId));
+    if (!sheetObj) return charSharedToMe;
+    if (sheetObj.sharedWithAll === true) return true;
+    if (reqPlayerId && Array.isArray(sheetObj.sharedWith) && sheetObj.sharedWith.includes(reqPlayerId)) return true;
+    return Boolean(charSharedToMe && sheetObj.privateOnly !== true && sheetObj.locked !== true);
+}
+
+function sanitizeSingleCharacterForClient(charObj, isHost = false, reqPlayerId = '') {
+    if (isHost || !charObj || typeof charObj !== 'object') return charObj;
+    if (reqPlayerId && charObj.ownerId && charObj.ownerId === reqPlayerId) {
+        return charObj;
+    }
+    const copy = Object.assign({}, charObj);
+    const sheets = Array.isArray(charObj.sheets) ? charObj.sheets : [];
+    let lockedCount = 0;
+    const visibleSheets = [];
+    for (const s of sheets) {
+        if (!s || typeof s !== 'object') continue;
+        if (canServerPlayerViewCharSheet(charObj, s, false, reqPlayerId)) {
+            const safeSheet = Object.assign({}, s);
+            if (safeSheet.pdfDataUrl && safeSheet.storageFileId) {
+                safeSheet.pdfDataUrl = '';
+            }
+            visibleSheets.push(safeSheet);
+        } else {
+            lockedCount += 1;
+        }
+    }
+    copy.sheets = visibleSheets;
+    copy._lockedSheetCount = lockedCount;
+    if (!canServerPlayerViewCharSheet(charObj, null, false, reqPlayerId)) {
+        copy.pdfDataUrl = '';
+        copy.extractedText = '';
+    }
+    return copy;
+}
+
+function sanitizeCharactersForClient(chars, isHost = false, reqPlayerId = '') {
+    const list = Array.isArray(chars) ? chars : [];
+    if (isHost) return list;
+    return list.map(c => sanitizeSingleCharacterForClient(c, false, reqPlayerId));
+}
+
+function sanitizeTabletopForRemote(tt, requesterPlayerId = '', knowledge = sessionState.knowledge) {
     if (!tt || typeof tt !== 'object') return tt;
     const rawTokens = Array.isArray(tt.tokens) ? tt.tokens : [];
     const safeTokens = rawTokens
-        .filter(t => t && !t.hiddenFromPlayers)
-        .map(t => {
-            if (t.type !== 'chest') return t;
-            const copy = Object.assign({}, t);
-            if (!copy.revealItemCountToPlayers && copy.locked) {
-                copy.chestItems = [];
-            }
-            return copy;
-        });
+        .map(t => sanitizeSingleTokenForRemote(t, requesterPlayerId, knowledge))
+        .filter(Boolean);
     const safeTextBoxes = (Array.isArray(tt.textBoxes) ? tt.textBoxes : [])
         .filter(tb => tb && !tb.hiddenFromPlayers);
     const safeDrawings = (Array.isArray(tt.drawings) ? tt.drawings : [])
@@ -406,7 +543,7 @@ function canPlayerLootTokenServer(tok, senderId, targetCharId = '') {
     return { ok: true };
 }
 
-function sanitizeSessionForClient(isHost = false) {
+function sanitizeSessionForClient(isHost = false, requesterPlayerId = '') {
     const compData = isHost
         ? sessionState.compendioData
         : sanitizeCompendioForRemotePlayers(sessionState.compendioData, sessionState.knowledge);
@@ -425,8 +562,8 @@ function sanitizeSessionForClient(isHost = false) {
                 streamerAlias: p.streamerAlias,
                 hasPin: Boolean(p.pin)
             })),
-        characters: sessionState.characters,
-        tabletop: isHost ? sessionState.tabletop : sanitizeTabletopForRemote(sessionState.tabletop),
+        characters: sanitizeCharactersForClient(sessionState.characters, isHost, requesterPlayerId),
+        tabletop: isHost ? sessionState.tabletop : sanitizeTabletopForRemote(sessionState.tabletop, requesterPlayerId, sessionState.knowledge),
         knowledge: sessionState.knowledge,
         compendioData: compData,
         quests: sessionState.quests,
@@ -963,13 +1100,13 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
         if (excludeSenderClientId && cid === excludeSenderClientId) continue;
         let outDelta = delta;
         if (!client.isHost && delta && typeof delta === 'object') {
+            const clientPid = resolveRequesterPlayerId(null, null, false, client.playerId || '', client.deviceId || '', cid);
             if ((delta.type === 'TOKEN_UPSERT' || delta.type === 'TOKEN_MOVE') && delta.token) {
-                if (delta.token.hiddenFromPlayers) {
+                const safeTok = sanitizeSingleTokenForRemote(delta.token, clientPid, sessionState.knowledge);
+                if (!safeTok) {
                     outDelta = { type: 'TOKEN_DELETE', tokenId: delta.token.id };
-                } else if (delta.token.type === 'chest' && delta.token.locked && !delta.token.revealItemCountToPlayers) {
-                    outDelta = Object.assign({}, delta, {
-                        token: Object.assign({}, delta.token, { chestItems: [] })
-                    });
+                } else {
+                    outDelta = Object.assign({}, delta, { token: safeTok });
                 }
             } else if (delta.type === 'CHEST_UPDATE' && delta.tokenId) {
                 const tok = ttTokens.find(t => t && t.id === delta.tokenId);
@@ -979,6 +1116,10 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
                         patch: Object.assign({}, delta.patch, { chestItems: [] })
                     });
                 }
+            } else if (delta.type === 'CHARACTER_UPDATE' && delta.character) {
+                outDelta = Object.assign({}, delta, {
+                    character: sanitizeSingleCharacterForClient(delta.character, false, clientPid)
+                });
             } else if (delta.type === 'TEXTBOX_UPSERT' && delta.textBox) {
                 if (delta.textBox.hiddenFromPlayers) {
                     outDelta = { type: 'TEXTBOX_DELETE', textBoxId: delta.textBox.id };
@@ -989,7 +1130,7 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
                 }
             } else if (delta.type === 'TABLETOP_SCENE_SYNC' && delta.scene) {
                 outDelta = Object.assign({}, delta, {
-                    scene: sanitizeTabletopForRemote(delta.scene)
+                    scene: sanitizeTabletopForRemote(delta.scene, clientPid, sessionState.knowledge)
                 });
             }
         }
@@ -1014,10 +1155,13 @@ function broadcastSessionSync(excludeSenderClientId = null, senderId = 'server',
         if (excludeSenderClientId && cid === excludeSenderClientId) continue;
         if (hostOnly && !client.isHost) continue;
         try {
+            const clientPid = client.isHost
+                ? 'gm-master'
+                : resolveRequesterPlayerId(null, null, false, client.playerId || '', client.deviceId || '', cid);
             const payload = `event: sync\ndata: ${JSON.stringify({
                 senderId,
                 senderClientId: excludeSenderClientId || null,
-                session: sanitizeSessionForClient(Boolean(client.isHost)),
+                session: sanitizeSessionForClient(Boolean(client.isHost), clientPid),
                 revision: Number(sessionState.revision) || 1,
                 updatedAt: sessionState.updatedAt
             })}\n\n`;
@@ -2053,10 +2197,11 @@ const server = http.createServer((req, res) => {
         });
 
         // Envia estado inicial ao conectar (sanitizando secrets para não-hosts)
+        const initPlayerId = isHost ? 'gm-master' : resolveRequesterPlayerId(req, parsedUrl, isHost, playerId, deviceId, clientId);
         const initPayload = {
             isHostClient: isHost,
             entryApproved: true,
-            session: sanitizeSessionForClient(isHost),
+            session: sanitizeSessionForClient(isHost, initPlayerId),
             room: sanitizeRoomForClient(isHost, true),
             onlinePlayers: getOnlinePlayersList(),
             pendingApprovals: getSanitizedPendingApprovals(isHost, deviceId)
@@ -2268,11 +2413,12 @@ const server = http.createServer((req, res) => {
                 error: 'Sua entrada aguarda aprovação do Host na Sala de Espera.'
             });
         }
+        const getReqPlayerId = resolveRequesterPlayerId(req, parsedUrl, isHost, '', deviceId, parsedUrl.searchParams.get('clientId') || '');
         const getPayload = {
             ok: true,
             isHostClient: isHost,
             entryApproved: true,
-            session: sanitizeSessionForClient(isHost),
+            session: sanitizeSessionForClient(isHost, getReqPlayerId),
             room: sanitizeRoomForClient(isHost, true),
             onlinePlayers: getOnlinePlayersList(),
             pendingApprovals: getSanitizedPendingApprovals(isHost, deviceId)
@@ -2707,7 +2853,20 @@ const server = http.createServer((req, res) => {
                         });
                         sessionState.lastPing = d.ping;
                     } else if (d.type === 'STUDY_REQUEST') {
-                        sessionState.lastStudyRequest = Object.assign({ id: 'study-' + now, at: now }, d);
+                        sessionState.lastStudyRequest = {
+                            id: String(d.requestId || ('study-' + now)),
+                            requestId: String(d.requestId || ('study-' + now)),
+                            at: now,
+                            entityKey: d.entityKey || '',
+                            entityTitle: d.entityTitle || '',
+                            tokenId: d.tokenId || '',
+                            aspects: Array.isArray(d.aspects) ? d.aspects.slice(0, 10) : [],
+                            aspectLabels: Array.isArray(d.aspectLabels) ? d.aspectLabels.slice(0, 10) : [],
+                            rollSummary: d.rollSummary || '',
+                            note: d.note || '',
+                            playerName: d.playerName || incoming.senderName || '',
+                            playerId: d.playerId || senderId || ''
+                        };
                     } else if (d.type === 'PRESENCE_UPDATE') {
                         broadcastSseEvent('presence', {
                             onlinePlayers: getOnlinePlayersList(),
@@ -2859,6 +3018,145 @@ const server = http.createServer((req, res) => {
                 return sendJson(res, 400, { ok: false, error: err.message });
             }
         });
+        return;
+    }
+
+    // API: Armazenar e servir PDFs privados por personagem/sub-ficha com controle de permissão por jogador/Mestre
+    if (pathname === '/api/character-sheets/file' && req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => {
+            body += chunk;
+            if (body.length > 20 * 1024 * 1024) req.destroy();
+        });
+        req.on('end', () => {
+            try {
+                const incoming = JSON.parse(body || '{}');
+                const deviceId = String(incoming.deviceId || reqDeviceId || '');
+                const senderId = String(incoming.senderId || (isHost ? 'gm-master' : ''));
+                const passcode = incoming.passcode || req.headers['x-room-passcode'] || '';
+
+                const banned = isClientBanned(req, deviceId, senderId);
+                if (banned) return sendJson(res, 403, { ok: false, banned: true, error: banned.reason || 'Banido da sala.' });
+                if (!sessionState.roomConfig.isOpen && !isHost) {
+                    return sendJson(res, 403, { ok: false, closed: true, error: 'Sala fechada pelo Mestre.' });
+                }
+                if (!verifyRoomPasscode(req, passcode)) {
+                    return sendJson(res, 401, { ok: false, authRequired: true, error: 'Senha incorreta.' });
+                }
+                if (!isClientEntryApproved(req, deviceId)) {
+                    return sendJson(res, 403, { ok: false, approvalRequired: true, error: 'Entrada aguarda aprovação do Host.' });
+                }
+                if (!isHost) {
+                    if (incoming.senderRole === 'gm' || senderId === 'gm-master') {
+                        return sendJson(res, 403, { ok: false, gmBlocked: true, error: 'Apenas o Host atua como Mestre.' });
+                    }
+                    const sp = (sessionState.players || []).find(p => p && p.id === senderId);
+                    if (!senderId || !sp || sp.role === 'gm') {
+                        return sendJson(res, 403, { ok: false, accountRequired: true, error: 'Conta de jogador válida necessária.' });
+                    }
+                }
+
+                const charId = String(incoming.charId || '').trim();
+                const sheetId = String(incoming.sheetId || '').trim();
+                const rawB64 = String(incoming.base64 || '');
+                if (!charId || !sheetId || !rawB64) {
+                    return sendJson(res, 400, { ok: false, error: 'charId, sheetId e base64 são obrigatórios.' });
+                }
+                const targetChar = (sessionState.characters || []).find(c => c && c.id === charId);
+                if (targetChar && !isHost && targetChar.ownerId && targetChar.ownerId !== senderId) {
+                    return sendJson(res, 403, { ok: false, error: 'Sem permissão para enviar PDF para a ficha de outro jogador.' });
+                }
+
+                const safeId = `${charId}_${sheetId}`.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 110);
+                if (!safeId || safeId.includes('..')) {
+                    return sendJson(res, 400, { ok: false, error: 'Identificador de ficha inválido.' });
+                }
+                const cleanB64 = rawB64.replace(/^data:[^;]+;base64,/i, '');
+                const buf = Buffer.from(cleanB64, 'base64');
+                if (!buf || buf.length < 16) {
+                    return sendJson(res, 400, { ok: false, error: 'Arquivo PDF vazio ou inválido.' });
+                }
+                const sig = buf.subarray(0, 5).toString('latin1');
+                if (sig !== '%PDF-') {
+                    return sendJson(res, 400, { ok: false, error: 'O arquivo enviado não possui assinatura %PDF- válida.' });
+                }
+
+                fs.mkdirSync(SHEETS_STORAGE_DIR, { recursive: true });
+                const storageFileId = safeId;
+                const destPath = path.join(SHEETS_STORAGE_DIR, `${storageFileId}.pdf`);
+                fs.writeFileSync(destPath, buf);
+                return sendJson(res, 200, { ok: true, storageFileId, byteLength: buf.length });
+            } catch (err) {
+                return sendJson(res, 500, { ok: false, error: err.message });
+            }
+        });
+        return;
+    }
+
+    if (pathname === '/api/character-sheets/file' && req.method === 'GET') {
+        const deviceId = parsedUrl.searchParams.get('deviceId') || reqDeviceId || '';
+        const clientId = parsedUrl.searchParams.get('clientId') || '';
+        const passcode = parsedUrl.searchParams.get('passcode') || req.headers['x-room-passcode'] || '';
+        const charId = String(parsedUrl.searchParams.get('charId') || '').trim();
+        const sheetId = String(parsedUrl.searchParams.get('sheetId') || '').trim();
+        const fileId = String(parsedUrl.searchParams.get('fileId') || '').trim();
+
+        const banned = isClientBanned(req, deviceId);
+        if (banned) return sendJson(res, 403, { ok: false, banned: true, error: banned.reason || 'Banido da sala.' });
+        if (!sessionState.roomConfig.isOpen && !isHost) {
+            return sendJson(res, 403, { ok: false, closed: true, error: 'Sala fechada.' });
+        }
+        if (!verifyRoomPasscode(req, passcode)) {
+            return sendJson(res, 401, { ok: false, authRequired: true, error: 'Senha necessária.' });
+        }
+        if (!isClientEntryApproved(req, deviceId)) {
+            return sendJson(res, 403, { ok: false, approvalRequired: true, error: 'Entrada aguarda aprovação do Host.' });
+        }
+
+        const reqPlayerId = resolveRequesterPlayerId(req, parsedUrl, isHost, '', deviceId, clientId);
+        let charObj = charId ? (sessionState.characters || []).find(c => c && c.id === charId) : null;
+        let sheetObj = null;
+        if (charObj && Array.isArray(charObj.sheets)) {
+            sheetObj = charObj.sheets.find(s =>
+                s && ((sheetId && s.id === sheetId) || (fileId && s.storageFileId === fileId))
+            ) || null;
+        }
+        if (!charObj && fileId) {
+            for (const c of (sessionState.characters || [])) {
+                const hit = Array.isArray(c?.sheets) ? c.sheets.find(s => s && s.storageFileId === fileId) : null;
+                if (hit) {
+                    charObj = c;
+                    sheetObj = hit;
+                    break;
+                }
+            }
+        }
+
+        if (!isHost) {
+            if (!charObj || !sheetObj || !canServerPlayerViewCharSheet(charObj, sheetObj, false, reqPlayerId)) {
+                return sendJson(res, 403, {
+                    ok: false,
+                    locked: true,
+                    error: 'Ficha PDF bloqueada. Apenas o dono da ficha (ou quem ele autorizou) e o Mestre podem visualizá-la.'
+                });
+            }
+        }
+
+        const resolvedFileId = String(fileId || sheetObj?.storageFileId || (charId && sheetId ? `${charId}_${sheetId}` : '')).replace(/[^a-zA-Z0-9._-]/g, '_');
+        if (!resolvedFileId || resolvedFileId.includes('..')) {
+            return sendJson(res, 400, { ok: false, error: 'Arquivo de ficha inválido.' });
+        }
+        const targetPdf = path.join(SHEETS_STORAGE_DIR, `${resolvedFileId}.pdf`);
+        if (!fs.existsSync(targetPdf)) {
+            return sendJson(res, 404, { ok: false, error: 'PDF não encontrado no servidor.' });
+        }
+        const rawName = String(sheetObj?.fileName || `${resolvedFileId}.pdf`).replace(/["\r\n]/g, '_');
+        res.writeHead(200, {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': `inline; filename="${rawName}"`,
+            'Cache-Control': 'no-store'
+        });
+        fs.createReadStream(targetPdf).pipe(res);
         return;
     }
 

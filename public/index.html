@@ -778,7 +778,11 @@
                         } else if (msg.type === 'STUDY_REQUEST') {
                             const activeP = getActivePlayer();
                             if (isEffectiveGmUser(activeP)) {
-                                showToast(`🔍 ${msg.playerName} usou "Estudar" em "${msg.entityTitle}"!`);
+                                if (typeof window.enqueueIncomingStudyRequest === 'function') {
+                                    window.enqueueIncomingStudyRequest(msg);
+                                } else {
+                                    showToast(`🔍 ${msg.playerName} usou "Estudar" em "${msg.entityTitle}"!`);
+                                }
                             }
                         }
                     };
@@ -837,14 +841,24 @@
                 }
                 this.syncServerSession();
             },
-            sendStudyRequest(entityKey, entityTitle) {
+            sendStudyRequest(entityKey, entityTitle, details = {}) {
                 const p = getActivePlayer();
+                const d = (details && typeof details === 'object') ? details : {};
+                const reqId = d.requestId || ('study-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000));
+                const aspects = Array.isArray(d.aspects) && d.aspects.length ? d.aspects.slice() : ['full'];
+                const aspectLabels = Array.isArray(d.aspectLabels) ? d.aspectLabels.slice() : [];
                 const reqPayload = {
                     type: 'STUDY_REQUEST',
+                    requestId: reqId,
                     playerId: activePlayerId,
                     playerName: p ? p.name : 'Jogador',
                     entityKey,
-                    entityTitle
+                    entityTitle,
+                    tokenId: d.tokenId || '',
+                    aspects,
+                    aspectLabels,
+                    rollSummary: d.rollSummary || '',
+                    note: d.note || ''
                 };
                 if (this.channel) {
                     this.channel.postMessage(reqPayload);
@@ -852,7 +866,8 @@
                 if (typeof this.postSessionPayload === 'function') {
                     this.postSessionPayload({ delta: reqPayload });
                 }
-                showToast(`🔍 Pedido de "Estudar" (${entityTitle}) enviado ao Mestre!`);
+                const focusStr = aspectLabels.length ? ` [${aspectLabels.join(', ')}]` : '';
+                showToast(`🔍 Pedido de "Estudar"${focusStr} (${entityTitle}) enviado ao Mestre!`);
             },
             async syncServerSession() {
                 if (!serverWritable) return;
@@ -1166,7 +1181,24 @@
                 if (isRemoteConnected) return;
                 localStorage.setItem(STORAGE_KEY_PLAYERS, JSON.stringify(playersData));
                 localStorage.setItem(STORAGE_KEY_ACTIVE_PLAYER, activePlayerId);
-                localStorage.setItem(STORAGE_KEY_CHARACTERS, JSON.stringify(charactersData));
+                const charsForLocal = (charactersData || []).map(ch => {
+                    if (!ch || typeof ch !== 'object') return ch;
+                    const copy = Object.assign({}, ch);
+                    if (typeof copy.pdfDataUrl === 'string' && copy.pdfDataUrl.length > 65536) {
+                        copy.pdfDataUrl = '';
+                    }
+                    if (Array.isArray(copy.sheets)) {
+                        copy.sheets = copy.sheets.map(s => {
+                            if (!s || typeof s !== 'object') return s;
+                            if (typeof s.pdfDataUrl === 'string' && s.pdfDataUrl.length > 65536) {
+                                return Object.assign({}, s, { pdfDataUrl: '' });
+                            }
+                            return s;
+                        });
+                    }
+                    return copy;
+                });
+                localStorage.setItem(STORAGE_KEY_CHARACTERS, JSON.stringify(charsForLocal));
                 localStorage.setItem(STORAGE_KEY_TABLETOP, JSON.stringify(tabletopState));
                 localStorage.setItem(STORAGE_KEY_CARDS, JSON.stringify(combatCards));
                 localStorage.setItem(STORAGE_KEY_KNOWLEDGE, JSON.stringify(entityKnowledge));
@@ -2544,9 +2576,21 @@
                     if (field === 'name') t.name = value;
                     if (field === 'hpCurrent') t.hpCurrent = value;
                     if (field === 'hpMax') t.hpMax = value;
+                    if (field === 'hpTemp') t.hpTemp = Math.max(0, Number(value) || 0);
                     if (field === 'ac') t.ac = value;
                 }
             });
+            if (typeof combatCards !== 'undefined' && Array.isArray(combatCards)) {
+                combatCards.forEach(card => {
+                    if (card && card.charId === charId) {
+                        if (field === 'name') card.name = `🛡️ ${value}`;
+                        if (field === 'hpCurrent') card.hp = Number(value) || 0;
+                        if (field === 'hpMax') card.maxHp = Math.max(1, Number(value) || 1);
+                        if (field === 'hpTemp') card.hpTemp = Math.max(0, Number(value) || 0);
+                        if (field === 'ac') card.ac = Number(value) || 10;
+                    }
+                });
+            }
             saveLocalPersistence();
             CompendioNetAdapter.broadcastCharacters();
             CompendioNetAdapter.broadcastTabletop();
@@ -2616,6 +2660,7 @@
             c.hpCurrent = Number(c.hpMax) || 10;
             c.hpTemp = 0;
             c.hitDieCurrent = Math.min(Number(c.hitDieMax) || 1, (Number(c.hitDieCurrent) || 0) + recHD);
+            updateCharacterField(charId, 'hpTemp', 0);
             updateCharacterField(charId, 'hpCurrent', c.hpCurrent);
             showToast(`🌙 Descanso Longo (${c.name}): PV restaurado e +${recHD} Dado(s) de Vida!`);
         }
@@ -2774,15 +2819,34 @@
             showToast(`🎲 Token "${title}" posicionado no Tabletop!`);
         }
 
-        function canSeeTokenExactStats(tok) {
-            const p = getActivePlayer();
+        function canSeeTokenExactStats(tok, aspect = 'hp', playerObj = null) {
+            const p = playerObj || getActivePlayer();
             if (!p || p.isUnauthenticated || !p.id) return false;
             if (isEffectiveGmUser(p)) return true;
+            if (!tok) return false;
             if (tok.ownerId === p.id) return true;
+            if (tok.studiedAspects && typeof tok.studiedAspects === 'object') {
+                const gList = Array.isArray(tok.studiedAspects.global) ? tok.studiedAspects.global : [];
+                if (gList.includes('full') || gList.includes(aspect)) return true;
+                const pList = tok.studiedAspects.players && Array.isArray(tok.studiedAspects.players[p.id])
+                    ? tok.studiedAspects.players[p.id]
+                    : [];
+                if (pList.includes('full') || pList.includes(aspect)) return true;
+            }
             if (tok.category && tok.itemKey) {
-                return getEffectiveKnowledgeLevel(tok.category, tok.itemKey, p.id) === 'studied';
+                if (getEffectiveKnowledgeLevel(tok.category, tok.itemKey, p.id) === 'studied') return true;
+                const rec = typeof getEntityKnowledgeRecord === 'function' ? getEntityKnowledgeRecord(tok.category, tok.itemKey, false) : null;
+                if (rec) {
+                    const gAsp = Array.isArray(rec.globalAspects) ? rec.globalAspects : [];
+                    const pAsp = rec.playerAspects && Array.isArray(rec.playerAspects[p.id]) ? rec.playerAspects[p.id] : [];
+                    if (gAsp.includes('full') || gAsp.includes(aspect) || pAsp.includes('full') || pAsp.includes(aspect)) return true;
+                }
             }
             return false;
+        }
+
+        function canSeeTokenAspect(tok, aspect = 'hp', playerObj = null) {
+            return canSeeTokenExactStats(tok, aspect, playerObj);
         }
 
         function openSheetFromTabletopToken(tokenId) {
@@ -3932,6 +3996,7 @@
                         ${canExportVisual && typeof CompendioExporter !== 'undefined' ? CompendioExporter.renderExportDropdownHtml('compendium') : ''}
                         ${isGm ? `
                             <button type="button" class="btn-summon-card" onclick="spawnCompendiumEntityToken('${safeCat}', '${safeGrp}', '${safeKey}', '', { placeInteractive: true })" title="Carregar este Token para clicar e posicionar no mapa Tabletop">🎲 Enviar ao Tabletop (Token)</button>
+                            ${['monsters', 'npcs', 'items'].includes(cat) ? `<button type="button" class="btn-action-bar" onclick="CompendioCharMedia.openEntryTokenStudio('${safeCat}', '${safeGrp}', '${safeKey}')" title="Personalizar imagem/GIF, zoom, enquadramento e anel do Token">🎛️ Ajeitar Token</button>` : ''}
                             <button type="button" class="btn-action-bar" onclick="openStudioModal()">＋ Nova Página</button>
                             <button type="button" class="btn-action-bar" onclick="editActiveEntry()">✏️ Editar esta Página</button>
                             <button type="button" class="btn-action-bar danger" onclick="deleteActiveEntry()">🗑️ Excluir</button>
@@ -4304,7 +4369,7 @@
                 const pathParts = itemData.path.split('/');
                 const fileName = pathParts.pop().replace(/\.json$/i, '');
                 const directory = pathParts.join('/');
-                const candidates = (suffixes, extensions = ['png', 'jpg', 'jpeg', 'webp']) =>
+                const candidates = (suffixes, extensions = ['png', 'jpg', 'jpeg', 'webp', 'gif']) =>
                     suffixes.flatMap(suffix => extensions.map(ext => `${directory}/${fileName}${suffix}.${ext}`));
 
                 tokenList.push(...candidates(['', '-token', '_token']));
@@ -4360,15 +4425,21 @@
             const resources = [];
 
             const tokenCandidates = [];
-            if (json.customToken) tokenCandidates.push(virtualFiles[json.customToken] || json.customToken);
+            const customTokVal = json.customToken || activeItemContext?.itemData?.customToken || '';
+            if (customTokVal) tokenCandidates.push(virtualFiles[customTokVal] || customTokVal);
             if (paths.token && paths.token.length) tokenCandidates.push(...paths.token);
 
             if (tokenCandidates.length) {
                 const tokenImg = renderFallbackImage(tokenCandidates, `Token de ${json.name || 'criatura'}`, 'token-image', true);
                 if (tokenImg) {
+                    const tokFit = json.customTokenFit || activeItemContext?.itemData?.customTokenFit || null;
+                    const ringCss = tokFit && tokFit.ringColor ? `border-color:${escapeHtmlText(tokFit.ringColor)}; box-shadow:0 0 12px ${escapeHtmlText(tokFit.ringColor)}88;` : '';
+                    const innerImg = (tokFit && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.buildFramedImgStyleCss)
+                        ? `<div class="tt-token-art-clip compendium-token-clip" style="width:156px; height:156px; border:3px solid #d8b467; ${ringCss} margin:0 auto;">${tokenImg.replace('class="token-image"', `class="token-image" style="${CompendioCharMedia.buildFramedImgStyleCss(tokFit)}"`)}</div>`
+                        : tokenImg;
                     resources.push(`
                         <div class="token-container">
-                            ${tokenImg}
+                            ${innerImg}
                             <span class="token-copy-hint">🖱️ Clique no Token para copiar</span>
                         </div>
                     `);
@@ -5434,22 +5505,39 @@
         }
 
         function extractTextOperatorsFromPdfChunk(chunkStr) {
-            if (!chunkStr || chunkStr.length > 180000) return '';
+            if (!chunkStr || chunkStr.length > 450000) return '';
             const pieces = [];
-            const tjRegex = /\(([^()]{1,240})\)\s*Tj/g;
+            const tjRegex = /\(((?:\\.|[^\\)]){1,500})\)\s*(?:Tj|'|")/g;
             let m;
             while ((m = tjRegex.exec(chunkStr)) !== null) {
                 const s = decodePdfStringToken('(' + m[1] + ')');
                 if (s) pieces.push(s);
             }
-            const tjArrRegex = /\[([^\][]{1,600})\]\s*TJ/g;
+            const hexTjRegex = /<([0-9A-Fa-f\s]{2,500})>\s*(?:Tj|'|")/g;
+            while ((m = hexTjRegex.exec(chunkStr)) !== null) {
+                const s = decodePdfStringToken('<' + m[1] + '>');
+                if (s) pieces.push(s);
+            }
+            const tjArrRegex = /\[([^\][]{1,1200})\]\s*TJ/g;
             while ((m = tjArrRegex.exec(chunkStr)) !== null) {
                 const sub = m[1];
-                const strTokens = sub.match(/\([^()]{1,200}\)/g) || [];
-                const line = strTokens.map(decodePdfStringToken).join('');
-                if (line.trim()) pieces.push(line);
+                const tokenRe = /(\((?:\\.|[^\\)]){1,300}\)|<[0-9A-Fa-f\s]{2,300}>|-?\d+(?:\.\d+)?)/g;
+                let partMatch;
+                let line = '';
+                while ((partMatch = tokenRe.exec(sub)) !== null) {
+                    const tok = partMatch[1];
+                    if (tok.startsWith('(') || tok.startsWith('<')) {
+                        line += decodePdfStringToken(tok);
+                    } else {
+                        const kern = parseFloat(tok);
+                        if (!isNaN(kern) && kern <= -90 && line && !line.endsWith(' ')) {
+                            line += ' ';
+                        }
+                    }
+                }
+                if (line.trim()) pieces.push(line.trim());
             }
-            return pieces.join(' ');
+            return pieces.join('\n');
         }
 
         async function extractTextAndFieldsFromPdf(arrayBuffer) {
@@ -5460,43 +5548,45 @@
             // 1. Extrai campos de formulário AcroForm (/T ... /V ...) removendo blocos stream..endstream antes
             const dictOnlyStr = rawStr.replace(/stream\r?\n[\s\S]*?endstream/g, ' ');
             const objBlocks = dictOnlyStr.split(/endobj/g);
+            const addFieldPair = (rawT, rawV) => {
+                const key = decodePdfHexEscapes(decodePdfStringToken(rawT)).replace(/\u0000/g, '').trim();
+                const val = decodePdfStringToken(rawV).replace(/\u0000/g, '').trim();
+                if (key && val && val !== 'Off' && val !== 'No' && val !== 'Yes') {
+                    fields[key] = val;
+                    fields[key.toLowerCase()] = val;
+                }
+            };
+            const valPat = /(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|[+-]?\d+(?:\.\d+)?)/;
             for (const block of objBlocks) {
                 if (!block.includes('/T') || !block.includes('/V')) continue;
                 const tMatch = block.match(/\/T\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>)/);
-                const vMatch = block.match(/\/V\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+)/);
+                const vMatch = block.match(new RegExp('\\/V\\s*' + valPat.source));
                 if (tMatch && vMatch) {
-                    const key = decodePdfHexEscapes(decodePdfStringToken(tMatch[1])).replace(/\u0000/g, '').trim();
-                    const val = decodePdfStringToken(vMatch[1]).replace(/\u0000/g, '').trim();
-                    if (key && val && val !== 'Off' && val !== 'No' && val !== 'Yes') {
-                        fields[key] = val;
-                        fields[key.toLowerCase()] = val;
-                    }
+                    addFieldPair(tMatch[1], vMatch[1]);
                 }
             }
 
-            // 2. Extrai texto de streams (FlateDecode ou texto puro) caso o PDF não seja AcroForm
+            // 2. Sempre extrai texto de streams (FlateDecode ou texto puro) como complemento/fallback ao AcroForm
             const textLines = [];
-            if (Object.keys(fields).length === 0 && !rawStr.includes('/AcroForm')) {
-                const streamRegex = /stream\r?\n/g;
-                let sm;
-                let streamCount = 0;
-                while ((sm = streamRegex.exec(rawStr)) !== null && streamCount < 15) {
-                    const startOffset = sm.index + sm[0].length;
-                    const endIdx = rawStr.indexOf('endstream', startOffset);
-                    if (endIdx === -1) break;
-                    let endOffset = endIdx;
-                    if (rawStr[endOffset - 1] === '\n') endOffset--;
-                    if (rawStr[endOffset - 1] === '\r') endOffset--;
+            const streamRegex = /stream\r?\n/g;
+            let sm;
+            let streamCount = 0;
+            while ((sm = streamRegex.exec(rawStr)) !== null && streamCount < 120) {
+                const startOffset = sm.index + sm[0].length;
+                const endIdx = rawStr.indexOf('endstream', startOffset);
+                if (endIdx === -1) break;
+                let endOffset = endIdx;
+                if (rawStr[endOffset - 1] === '\n') endOffset--;
+                if (rawStr[endOffset - 1] === '\r') endOffset--;
 
-                    const sliceLen = endOffset - startOffset;
-                    if (sliceLen > 0 && sliceLen < 120000) {
-                        streamCount++;
-                        const slice = bytes.subarray(startOffset, endOffset);
-                        const decompressed = await tryDecompressPdfStream(slice);
-                        const sourceChunk = decompressed || rawStr.slice(startOffset, endOffset);
-                        const extracted = extractTextOperatorsFromPdfChunk(sourceChunk);
-                        if (extracted.trim()) textLines.push(extracted.trim());
-                    }
+                const sliceLen = endOffset - startOffset;
+                if (sliceLen > 0 && sliceLen < 400000) {
+                    streamCount++;
+                    const slice = bytes.subarray(startOffset, endOffset);
+                    const decompressed = await tryDecompressPdfStream(slice);
+                    const sourceChunk = decompressed || rawStr.slice(startOffset, endOffset);
+                    const extracted = extractTextOperatorsFromPdfChunk(sourceChunk);
+                    if (extracted.trim()) textLines.push(extracted.trim());
                 }
             }
 
@@ -5661,6 +5751,7 @@
                 const hpParts = hpStr.split('/');
                 hpCurrent = Math.max(0, parseInt(hpParts[0]) || 8);
                 hpMax = Math.max(1, parseInt(hpParts[1] ?? pickPdfFieldExact(fields, ['Esquerda baixo 12_2', 'Esquerda baixo 12_5'], String(hpCurrent))) || hpCurrent);
+                hpTemp = parseInt(pickPdfFieldExact(fields, ['Esquerda baixo 12_3', 'TempHP', 'PVTemp', 'HPTemp'], '0')) || 0;
                 speed = pickPdfFieldExact(fields, ['Números Centralizados HV 12 Single_3'], '9m');
                 passivePerceptionVal = parseInt(pickPdfFieldExact(fields, ['Números Centralizados HV 12 Single_2'], '0')) || 0;
                 const initRaw = pickPdfFieldExact(fields, ['Números Centralizados HV 12 Single'], '');
@@ -5703,28 +5794,56 @@
                     }
                 }
             } else {
-                // D&D 5e Clássico / Fluxo de texto genérico
+                // D&D 5e Clássico / Fluxo de texto genérico (AcroForm + fallback em texto plano extraído)
+                const rxText = (rx) => {
+                    const m = (fullText || '').match(rx);
+                    return m && m[1] ? String(m[1]).trim() : '';
+                };
                 name = pickPdfFieldExact(fields, ['CharacterName', 'CharacterName 2', 'CharName', 'Nome do Personagem', 'Nome', 'Name'], '') ||
-                    (fullText.match(/(?:Character Name|Nome do Personagem|Nome)\s*[:=-]\s*([^\n\r]+)/i)?.[1]?.trim()) ||
+                    rxText(/(?:Character\s*Name|Nome\s*do\s*Personagem|Nome)\s*[:=-]\s*([^\n\r]+)/i) ||
                     cleanFileName || 'Herói Importado';
-                const classLevelRaw = pickPdfFieldExact(fields, ['ClassLevel', 'Class & Level', 'Classe e Nível', 'Classe', 'Class'], '') || 'Guerreiro 1';
-                const lvlMatch = classLevelRaw.match(/(\d{1,2})/);
+                const classLevelRaw = pickPdfFieldExact(fields, ['ClassLevel', 'Class & Level', 'Classe e Nível', 'Classe', 'Class'], '') ||
+                    rxText(/(?:Class\s*(?:&|and)?\s*Level|Classe\s*(?:e\s*N[ií]vel)?)\s*[:=-]\s*([^\n\r]+)/i) ||
+                    'Guerreiro 1';
+                const lvlMatch = classLevelRaw.match(/(\d{1,2})/) || (fullText || '').match(/(?:Level|N[ií]vel|Nv\.?)\s*[:=-]?\s*(\d{1,2})/i);
                 level = lvlMatch ? Math.max(1, parseInt(lvlMatch[1]) || 1) : 1;
                 className = classLevelRaw.replace(/\d+/g, '').replace(/[\/,()-]+/g, ' ').trim() || 'Guerreiro';
-                race = pickPdfFieldExact(fields, ['Race ', 'Race', 'Raça', 'Raca', 'Species'], 'Humano');
-                alignment = pickPdfFieldExact(fields, ['Alignment', 'Tendência', 'Alinhamento'], 'Neutro');
+                race = pickPdfFieldExact(fields, ['Race ', 'Race', 'Raça', 'Raca', 'Species'], '') ||
+                    rxText(/(?:Race|Ra[çc]a|Species)\s*[:=-]\s*([^\n\r]+)/i) ||
+                    'Humano';
+                alignment = pickPdfFieldExact(fields, ['Alignment', 'Tendência', 'Alinhamento'], '') ||
+                    rxText(/(?:Alignment|Tend[êe]ncia|Alinhamento)\s*[:=-]\s*([^\n\r]+)/i) ||
+                    'Neutro';
 
-                str = parseInt(pickPdfFieldExact(fields, ['STR', 'Strength', 'Força'], '10')) || 10;
-                dex = parseInt(pickPdfFieldExact(fields, ['DEX', 'Dexterity', 'Destreza'], '10')) || 10;
-                con = parseInt(pickPdfFieldExact(fields, ['CON', 'Constitution', 'Constituição'], '10')) || 10;
-                int = parseInt(pickPdfFieldExact(fields, ['INT', 'Intelligence', 'Inteligência'], '10')) || 10;
-                wis = parseInt(pickPdfFieldExact(fields, ['WIS', 'Wisdom', 'Sabedoria'], '10')) || 10;
-                cha = parseInt(pickPdfFieldExact(fields, ['CHA', 'Charisma', 'Carisma'], '10')) || 10;
+                const pickStat = (fieldCandidates, textRx, defVal = 10) => {
+                    const direct = parseInt(pickPdfFieldExact(fields, fieldCandidates, ''), 10);
+                    if (!isNaN(direct) && direct >= 1 && direct <= 30) return direct;
+                    const txt = rxText(textRx);
+                    const parsed = parseInt(txt, 10);
+                    if (!isNaN(parsed) && parsed >= 1 && parsed <= 30) return parsed;
+                    return defVal;
+                };
+                str = pickStat(['STR', 'Strength', 'Força', 'FOR'], /\b(?:STR|FOR|Strength|For[çc]a)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
+                dex = pickStat(['DEX', 'Dexterity', 'Destreza', 'DES'], /\b(?:DEX|DES|Dexterity|Destreza)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
+                con = pickStat(['CON', 'Constitution', 'Constituição'], /\b(?:CON|Constitution|Constitui[çc][ãa]o)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
+                int = pickStat(['INT', 'Intelligence', 'Inteligência'], /\b(?:INT|Intelligence|Intelig[êe]ncia)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
+                wis = pickStat(['WIS', 'Wisdom', 'Sabedoria', 'SAB'], /\b(?:WIS|SAB|Wisdom|Sabedoria)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
+                cha = pickStat(['CHA', 'Charisma', 'Carisma', 'CAR'], /\b(?:CHA|CAR|Charisma|Carisma)\b\s*[:=-]?\s*(\d{1,2})/i, 10);
 
-                hpMax = Math.max(1, parseInt(pickPdfFieldExact(fields, ['HPMax', 'MaxHP', 'PVMax'], '12')) || 12);
-                hpCurrent = Math.max(0, parseInt(pickPdfFieldExact(fields, ['HPCurrent', 'CurrentHP', 'PVAtuais'], String(hpMax))) || hpMax);
-                ac = Math.max(1, parseInt(pickPdfFieldExact(fields, ['AC', 'CA', 'ArmorClass'], '14')) || 14);
-                speed = pickPdfFieldExact(fields, ['Speed', 'Deslocamento'], '9m (30 ft)');
+                const hpMaxTxt = rxText(/(?:HP\s*Max(?:imum)?|Hit\s*Point\s*Maximum|PV\s*M[áa]x(?:imo)?|Pontos\s*de\s*Vida\s*M[áa]x)\s*[:=-]?\s*(\d{1,4})/i);
+                const hpCurTxt = rxText(/(?:Current\s*Hit\s*Points|HP\s*Current|PV\s*Atuais?)\s*[:=-]?\s*(\d{1,4})/i);
+                const hpTmpTxt = rxText(/(?:Temp(?:orary)?\s*Hit\s*Points|Temp\s*HP|HP\s*Temp|PV\s*Temp(?:or[áa]rios?)?)\s*[:=-]?\s*(\d{1,4})/i);
+                const acTxt = rxText(/(?:Armor\s*Class|Classe\s*de\s*Armadura|\bAC\b|\bCA\b)\s*[:=-]?\s*(\d{1,2})/i);
+
+                hpMax = Math.max(1, parseInt(pickPdfFieldExact(fields, ['HPMax', 'MaxHP', 'PVMax'], hpMaxTxt || '12')) || 12);
+                hpCurrent = Math.max(0, parseInt(pickPdfFieldExact(fields, ['HPCurrent', 'CurrentHP', 'PVAtuais'], hpCurTxt || String(hpMax))) || hpMax);
+                hpTemp = Math.max(0, parseInt(pickPdfFieldExact(fields, ['HPTemp', 'TempHP', 'PVTemp', 'TemporaryHitPoints'], hpTmpTxt || '0')) || 0);
+                ac = Math.max(1, parseInt(pickPdfFieldExact(fields, ['AC', 'CA', 'ArmorClass'], acTxt || '14')) || 14);
+                speed = pickPdfFieldExact(fields, ['Speed', 'Deslocamento'], '') ||
+                    rxText(/(?:Speed|Deslocamento)\s*[:=-]\s*([^\n\r]+)/i) ||
+                    '9m (30 ft)';
+                const initRaw = pickPdfFieldExact(fields, ['Initiative', 'Init', 'Iniciativa'], rxText(/(?:Initiative|Iniciativa)\s*[:=-]?\s*([+-]?\d{1,2})/i));
+                if (initRaw !== '' && !isNaN(parseInt(initRaw))) initVal = parseInt(initRaw);
                 hitDieType = 10;
                 hitDieCurrent = level;
                 hitDieMax = level;
@@ -5776,7 +5895,9 @@
                 features: featuresList.join('\n'),
                 inventory: combinedInventory,
                 notes: combinedNotes,
-                tokenImg: ''
+                tokenImg: '',
+                extractedText: (fullText || '').slice(0, 60000),
+                _pdfFieldCount: Object.keys(fields || {}).filter(k => k !== k.toLowerCase() || !fields[k.toUpperCase()]).length
             };
         }
 
@@ -6039,14 +6160,51 @@
             };
         }
 
+        function _blobToDataUrl(blob) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => reject(reader.error || new Error('Falha ao ler arquivo'));
+                reader.readAsDataURL(blob);
+            });
+        }
+
         async function processUniversalFileIntoCharacters(fileOrBlob, fileName) {
             const ext = (fileName.split('.').pop() || '').toLowerCase();
             let newChar = null;
             if (ext === 'pdf') {
-                showToast(`📄 Lendo campos AcroForm e texto de "${fileName}"...`);
+                showToast(`📄 Lendo campos AcroForm, texto e anexando PDF Viewer para "${fileName}"...`);
                 const arrayBuffer = await fileOrBlob.arrayBuffer();
                 const pdfData = await extractTextAndFieldsFromPdf(arrayBuffer);
                 newChar = parseCharacterFromPdfData(pdfData, fileName);
+                const activeP = getActivePlayer();
+                if (!newChar.ownerId && activeP && !activeP.isUnauthenticated) {
+                    newChar.ownerId = activeP.id || '';
+                    newChar.ownerName = activeP.name || '';
+                }
+                const sheetId = 'sheet-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000);
+                let pdfDataUrl = '';
+                try { pdfDataUrl = await _blobToDataUrl(fileOrBlob); } catch (e) {}
+                const pdfSheet = {
+                    id: sheetId,
+                    kind: 'pdf',
+                    title: fileName.replace(/\.[^.]+$/, '') || 'Ficha PDF',
+                    fileName,
+                    locked: true,
+                    privateOnly: false,
+                    sharedWith: [],
+                    sharedWithAll: false,
+                    extractedText: newChar.extractedText || pdfData.fullText || '',
+                    pdfDataUrl,
+                    storageFileId: '',
+                    createdAt: Date.now(),
+                    updatedAt: Date.now()
+                };
+                newChar.sheets = [pdfSheet];
+                newChar.activeSubSheetId = sheetId;
+                if (window.CompendioSheetVault && typeof window.CompendioSheetVault.storePdfBlobForSheet === 'function') {
+                    await window.CompendioSheetVault.storePdfBlobForSheet(newChar, pdfSheet, fileOrBlob, pdfDataUrl);
+                }
             } else if (ext === 'html' || ext === 'htm') {
                 const rawHtml = await fileOrBlob.text();
                 newChar = parseCharacterFromHtmlString(rawHtml, fileName);
@@ -6866,6 +7024,7 @@
     <script src="js/sheet-exporter.js"></script>
     <script src="js/combat-sync.js"></script>
     <script src="js/character-media.js"></script>
+    <script src="js/char-sheets-viewer.js"></script>
     <script src="js/character-vtt.js"></script>
     <script src="js/compendium-import-sync.js"></script>
     <script src="js/net-realtime.js"></script>

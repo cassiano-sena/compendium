@@ -9,39 +9,51 @@ window.combatTurnState = {
     round: 1
 };
 
-// Sincroniza PV entre Card da Runa, Token do Tabletop e Ficha de Personagem
-function syncCombatEntityHp(cardOrTokenOrCharId, newHp, newMaxHp = null) {
+function _resolveCombatEntityBundle(cardOrTokenOrCharId) {
     let targetCard = null;
     let targetToken = null;
     let targetChar = null;
 
-    if (typeof combatCards !== 'undefined') {
+    if (typeof combatCards !== 'undefined' && Array.isArray(combatCards)) {
         targetCard = combatCards.find(c =>
-            String(c.id) === String(cardOrTokenOrCharId) ||
-            (c.tokenId && String(c.tokenId) === String(cardOrTokenOrCharId)) ||
-            (c.charId && String(c.charId) === String(cardOrTokenOrCharId))
-        );
+            c && (
+                String(c.id) === String(cardOrTokenOrCharId) ||
+                (c.tokenId && String(c.tokenId) === String(cardOrTokenOrCharId)) ||
+                (c.charId && String(c.charId) === String(cardOrTokenOrCharId))
+            )
+        ) || null;
     }
 
     if (typeof tabletopState !== 'undefined' && Array.isArray(tabletopState.tokens)) {
         targetToken = tabletopState.tokens.find(t =>
-            String(t.id) === String(cardOrTokenOrCharId) ||
-            (targetCard && targetCard.tokenId && String(t.id) === String(targetCard.tokenId)) ||
-            (t.refId && String(t.refId) === String(cardOrTokenOrCharId)) ||
-            (targetCard && targetCard.charId && String(t.refId) === String(targetCard.charId))
-        );
+            t && (
+                String(t.id) === String(cardOrTokenOrCharId) ||
+                (targetCard && targetCard.tokenId && String(t.id) === String(targetCard.tokenId)) ||
+                (t.refId && String(t.refId) === String(cardOrTokenOrCharId)) ||
+                (targetCard && targetCard.charId && String(t.refId) === String(targetCard.charId))
+            )
+        ) || null;
     }
 
-    if (typeof charactersData !== 'undefined') {
+    if (typeof charactersData !== 'undefined' && Array.isArray(charactersData)) {
         const charIdCandidate = (targetCard && targetCard.charId) || (targetToken && targetToken.refId) || cardOrTokenOrCharId;
-        targetChar = charactersData.find(c => String(c.id) === String(charIdCandidate));
+        targetChar = charactersData.find(c => c && String(c.id) === String(charIdCandidate)) || null;
     }
+    return { targetCard, targetToken, targetChar };
+}
+
+// Sincroniza PV (atual, máximo e temporário) entre Card da Runa, Token do Tabletop e Ficha de Personagem
+function syncCombatEntityHp(cardOrTokenOrCharId, newHp, newMaxHp = null, newTempHp = undefined) {
+    const { targetCard, targetToken, targetChar } = _resolveCombatEntityBundle(cardOrTokenOrCharId);
+    const hasTemp = newTempHp !== undefined && newTempHp !== null && !isNaN(Number(newTempHp));
+    const clampedTemp = hasTemp ? Math.max(0, Math.round(Number(newTempHp) || 0)) : null;
 
     if (targetCard) {
         if (newMaxHp !== null && !isNaN(Number(newMaxHp))) {
             targetCard.maxHp = Math.max(1, Number(newMaxHp));
         }
         targetCard.hp = Math.max(0, Math.min(targetCard.maxHp, Number(newHp) || 0));
+        if (clampedTemp !== null) targetCard.hpTemp = clampedTemp;
     }
 
     if (targetToken) {
@@ -50,6 +62,7 @@ function syncCombatEntityHp(cardOrTokenOrCharId, newHp, newMaxHp = null) {
         }
         const maxT = Number(targetToken.hpMax) || (targetCard ? targetCard.maxHp : 100);
         targetToken.hpCurrent = Math.max(0, Math.min(maxT, Number(newHp) || 0));
+        if (clampedTemp !== null) targetToken.hpTemp = clampedTemp;
     }
 
     if (targetChar) {
@@ -57,11 +70,19 @@ function syncCombatEntityHp(cardOrTokenOrCharId, newHp, newMaxHp = null) {
             targetChar.hpMax = Math.max(1, Number(newMaxHp));
         }
         targetChar.hpCurrent = Math.max(0, Math.min(Number(targetChar.hpMax) || 100, Number(newHp) || 0));
+        if (clampedTemp !== null) targetChar.hpTemp = clampedTemp;
+        if (targetChar.hpCurrent > 0 && targetChar.deathSaves) {
+            targetChar.deathSaves = { successes: 0, failures: 0 };
+        }
     }
 
     if (typeof saveLocalPersistence === 'function') saveLocalPersistence();
     if (typeof CompendioNetAdapter !== 'undefined') {
-        if (CompendioNetAdapter.broadcastTabletop) CompendioNetAdapter.broadcastTabletop();
+        if (targetToken && typeof CompendioNetAdapter.broadcastTokenDelta === 'function') {
+            CompendioNetAdapter.broadcastTokenDelta('upsert', targetToken);
+        } else if (CompendioNetAdapter.broadcastTabletop) {
+            CompendioNetAdapter.broadcastTabletop();
+        }
         if (CompendioNetAdapter.broadcastCharacters) CompendioNetAdapter.broadcastCharacters();
         if (CompendioNetAdapter.broadcastCombat) CompendioNetAdapter.broadcastCombat();
     }
@@ -71,6 +92,51 @@ function syncCombatEntityHp(cardOrTokenOrCharId, newHp, newMaxHp = null) {
         if (activeModule === 'tabletop' && typeof renderTabletopModule === 'function') renderTabletopModule();
         if (activeModule === 'character' && typeof renderCharacterModule === 'function') renderCharacterModule();
     }
+}
+
+/** Aplica dano (absorvendo PV Temporário 1º pela regra D&D 5e) ou cura de PV reais. */
+function applyCombatEntityDamageOrHeal(cardOrTokenOrCharId, amount, isDamage = true) {
+    const { targetCard, targetToken, targetChar } = _resolveCombatEntityBundle(cardOrTokenOrCharId);
+    const ref = targetToken || targetCard || targetChar;
+    if (!ref) return null;
+
+    const maxHp = Math.max(1, Number(targetToken?.hpMax ?? targetCard?.maxHp ?? targetChar?.hpMax ?? 1));
+    const curHp = Math.max(0, Number(targetToken?.hpCurrent ?? targetCard?.hp ?? targetChar?.hpCurrent ?? 0));
+    const curTemp = Math.max(0, Number(targetToken?.hpTemp ?? targetCard?.hpTemp ?? targetChar?.hpTemp ?? 0));
+    const val = Math.max(0, Math.round(Number(amount) || 0));
+
+    let nextHp = curHp;
+    let nextTemp = curTemp;
+    if (isDamage) {
+        let rem = val;
+        if (curTemp > 0) {
+            const absorbed = Math.min(curTemp, rem);
+            nextTemp = curTemp - absorbed;
+            rem -= absorbed;
+        }
+        nextHp = Math.max(0, curHp - rem);
+    } else {
+        nextHp = Math.min(maxHp, curHp + val);
+    }
+
+    syncCombatEntityHp(cardOrTokenOrCharId, nextHp, maxHp, nextTemp);
+    return { hp: nextHp, maxHp, hpTemp: nextTemp };
+}
+
+/** Define ou concede PV Temporário (mode='grant' aplica regra não-cumulativa Math.max). */
+function setCombatEntityTempHp(cardOrTokenOrCharId, value, mode = 'set') {
+    const { targetCard, targetToken, targetChar } = _resolveCombatEntityBundle(cardOrTokenOrCharId);
+    const ref = targetToken || targetCard || targetChar;
+    if (!ref) return null;
+
+    const maxHp = Math.max(1, Number(targetToken?.hpMax ?? targetCard?.maxHp ?? targetChar?.hpMax ?? 1));
+    const curHp = Math.max(0, Number(targetToken?.hpCurrent ?? targetCard?.hp ?? targetChar?.hpCurrent ?? 0));
+    const curTemp = Math.max(0, Number(targetToken?.hpTemp ?? targetCard?.hpTemp ?? targetChar?.hpTemp ?? 0));
+    const cleanVal = Math.max(0, Math.round(Number(value) || 0));
+    const nextTemp = mode === 'grant' ? Math.max(curTemp, cleanVal) : cleanVal;
+
+    syncCombatEntityHp(cardOrTokenOrCharId, curHp, maxHp, nextTemp);
+    return nextTemp;
 }
 
 /* =========================================================================
@@ -114,7 +180,7 @@ function _scoreTokenFilename(filePath) {
     if (/(?:^|[-_])(art|fluff|full|map|scene|banner)(?:[-_]|$)/.test(stem)) score -= 25;
     if (/(?:^|[-_])big(?:[-_]?v\d+)?$/.test(stem)) score -= 18;
     if (/\.png$/i.test(fileName)) score += 3;
-    else if (/\.webp$/i.test(fileName)) score += 2;
+    else if (/\.webp$/i.test(fileName) || /\.gif$/i.test(fileName)) score += 2;
     else if (/\.jpe?g$/i.test(fileName)) score += 1;
     return score;
 }
@@ -555,7 +621,7 @@ function buildCompendiumTokenImageCandidates(itemData = {}, json = null, opts = 
     });
 
     // 3. Candidatos determinísticos no diretório real da entrada (quando path NÃO é só o legado "./data/...")
-    const extensions = ['png', 'webp', 'jpg', 'jpeg'];
+    const extensions = ['png', 'webp', 'gif', 'jpg', 'jpeg'];
     const isDummyDataDir = /^\.?\/?data$/i.test(pathDir);
     if (pathDir && pathStem && !isDummyDataDir) {
         ['', '-token', '_token'].forEach(sfx => {
@@ -750,6 +816,10 @@ function getTokenRenderImageCandidates(tok) {
             if (found) entry = found.entry || found;
         }
         const inlineHtml = (entry?.inlineContent && /<[a-z]/i.test(entry.inlineContent)) ? entry.inlineContent : '';
+        if (entry?.customToken) {
+            const vf = (typeof virtualFiles !== 'undefined' && virtualFiles) ? virtualFiles : {};
+            push(vf[entry.customToken] || entry.customToken);
+        }
         const paths = buildCompendiumTokenImageCandidates(entry || {}, null, {
             category: cat,
             groupKey: tok.groupKey || '',
@@ -924,10 +994,12 @@ function spawnMonsterCardFromSheet(mobName, baseHp, acVal) {
             y: 224 + (Math.floor(tabletopState.tokens.length / 10) * gridPx),
             hpCurrent: finalHp,
             hpMax: finalHp,
+            hpTemp: 0,
             ac: finalAc,
             initMod,
             sizeSquares: footprint,
-            imgSrc
+            imgSrc,
+            ...(ctx?.loadedJson?.customTokenFit || ctx?.itemData?.customTokenFit ? { imgFit: ctx?.loadedJson?.customTokenFit || ctx?.itemData?.customTokenFit } : {})
         });
         spawnedTokenIds.push(tokId);
 
@@ -938,6 +1010,7 @@ function spawnMonsterCardFromSheet(mobName, baseHp, acVal) {
             name: displayName,
             hp: finalHp,
             maxHp: finalHp,
+            hpTemp: 0,
             ac: finalAc,
             initiative: 0,
             initMod,
@@ -1012,6 +1085,7 @@ function addPartyCharactersToCombatHand() {
             name: `🛡️ ${c.name}`,
             hp: Number(c.hpCurrent ?? c.hp?.current) || 10,
             maxHp: Number(c.hpMax ?? c.hp?.max) || 10,
+            hpTemp: Math.max(0, Number(c.hpTemp) || 0),
             ac: Number(c.ac) || 14,
             initiative: 0,
             initMod,
@@ -1267,6 +1341,7 @@ function openCombatRuneForToken(tokenId) {
             name: tok.name || 'Combatente',
             hp: hpCur,
             maxHp: hpMax,
+            hpTemp: Math.max(0, Number(tok.hpTemp ?? linkedChar?.hpTemp) || 0),
             ac: Number(tok.ac) || Number(linkedChar?.ac) || 12,
             initiative: 0,
             initMod,
@@ -1403,8 +1478,20 @@ function renderDynamicInitiativeTrackerHtml() {
                 ? (typeof getPlayerColor === 'function' && ownerId ? getPlayerColor(ownerId) : '#4fc3f7')
                 : '#e57373';
 
-            const canSeeExactHp = isGm || card.isPc || (ownerId && ownerId === activePl?.id);
-            const hpPct = Math.max(0, Math.min(100, Math.round(((Number(card.hp) || 0) / Math.max(1, Number(card.maxHp) || 1)) * 100)));
+            const linkedChar = card.charId && typeof charactersData !== 'undefined'
+                ? charactersData.find(ch => ch && ch.id === card.charId)
+                : null;
+            const linkedTok = (card.tokenId && typeof tabletopState !== 'undefined' && Array.isArray(tabletopState?.tokens))
+                ? tabletopState.tokens.find(t => t && String(t.id) === String(card.tokenId))
+                : null;
+            const canSeeExactHp = isGm || card.isPc || (ownerId && ownerId === activePl?.id)
+                || (linkedTok && typeof canSeeTokenExactStats === 'function' && canSeeTokenExactStats(linkedTok, 'hp'));
+            const canSeeExactAc = isGm || card.isPc || (ownerId && ownerId === activePl?.id)
+                || (linkedTok && typeof canSeeTokenExactStats === 'function' && canSeeTokenExactStats(linkedTok, 'ac'));
+            const curTemp = Math.max(0, Number(card.hpTemp) || 0);
+            const maxHpNum = Math.max(1, Number(card.maxHp) || 1);
+            const hpPct = Math.max(0, Math.min(100, Math.round(((Number(card.hp) || 0) / maxHpNum) * 100)));
+            const tempPct = (canSeeExactHp && curTemp > 0) ? Math.min(100, Math.round((curTemp / maxHpNum) * 100)) : 0;
             const hpBarColor = hpPct > 50 ? '#66bb6a' : (hpPct > 20 ? '#ffa726' : '#ef5350');
             const qualLabel = typeof describeQualitativeHealth === 'function'
                 ? describeQualitativeHealth(card.hp, card.maxHp, card.isPc ? 'pc' : 'monster')
@@ -1414,12 +1501,18 @@ function renderDynamicInitiativeTrackerHtml() {
                 `<span class="tt-init-cond">${escapeHtmlText(e.name)} (${e.turns}t)</span>`
             ).join('');
 
-            const linkedChar = card.charId && typeof charactersData !== 'undefined'
-                ? charactersData.find(ch => ch && ch.id === card.charId)
-                : null;
-            const avatarHtml = (linkedChar && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml && (linkedChar.iconImg || linkedChar.tokenImg || linkedChar.splashArtImg))
-                ? CompendioCharMedia.renderCharacterAvatarThumbHtml(linkedChar, 20, '🛡️', 'tt-init-avatar')
-                : '';
+            let avatarHtml = '';
+            if (linkedChar && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml && (linkedChar.iconImg || linkedChar.tokenImg || linkedChar.splashArtImg)) {
+                avatarHtml = CompendioCharMedia.renderCharacterAvatarThumbHtml(linkedChar, 20, '🛡️', 'tt-init-avatar');
+            } else if ((card.iconImg || linkedTok?.imgSrc) && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.buildFramedImgStyleCss) {
+                const src = card.iconImg || linkedTok.imgSrc;
+                const fitCss = CompendioCharMedia.buildFramedImgStyleCss(card.iconFit || linkedTok?.imgFit || null);
+                avatarHtml = `<span class="char-avatar-clip tt-init-avatar" style="width:20px; height:20px;"><img src="${escapeHtmlText(src)}" alt="" style="${fitCss}"></span>`;
+            }
+
+            const hpHudLabel = canSeeExactHp
+                ? `${card.hp}${curTemp > 0 ? ` (+${curTemp} Temp)` : ''}/${card.maxHp} PV${canSeeExactAc ? ` • CA ${card.ac || 10}` : ''}`
+                : `${qualLabel}${canSeeExactAc ? ` • CA ${card.ac || 10}` : ''}`;
 
             return `
                 <div class="tt-init-row ${isCurrent ? 'is-active-turn' : ''} ${isDead ? 'is-down' : ''}" onclick="focusCombatantTokenOnTabletop(${safeId})" title="Clique para centralizar a câmera no Token deste combatente">
@@ -1433,8 +1526,8 @@ function renderDynamicInitiativeTrackerHtml() {
                             <span class="tt-init-name">${escapeHtmlText(card.name)}</span>
                         </div>
                         <div class="tt-init-hp-wrap">
-                            <div class="tt-init-hp-bar"><div class="tt-init-hp-fill" style="width:${hpPct}%; background:${hpBarColor};"></div></div>
-                            <span class="tt-init-hp-text">${canSeeExactHp ? `${card.hp}/${card.maxHp} PV • CA ${card.ac || 10}` : qualLabel}</span>
+                            <div class="tt-init-hp-bar"><div class="tt-init-hp-fill" style="width:${hpPct}%; background:${hpBarColor};"></div>${tempPct > 0 ? `<div class="tt-init-hp-temp-fill" style="width:${tempPct}%;"></div>` : ''}</div>
+                            <span class="tt-init-hp-text">${hpHudLabel}</span>
                         </div>
                         ${effTags ? `<div class="tt-init-conds">${effTags}</div>` : ''}
                     </div>
@@ -1580,6 +1673,9 @@ function renderCombatHand() {
                         <span style="font-size:11px; color:#aaa;">/</span>
                         <input type="number" class="card-hp-input" value="${mob.maxHp}" min="1" title="PV máximos" onclick="event.stopPropagation()" onchange="setCardHp(${safeId}, 'max', this.value)">
                     </span>
+                    <span style="display:inline-flex; align-items:center; gap:2px; font-size:11px; color:#4fc3f7;" title="PV Temporário (absorve dano primeiro)">
+                        💧<input type="number" class="card-hp-input" min="0" style="width:34px; color:#4fc3f7;" value="${Math.max(0, Number(mob.hpTemp) || 0)}" onclick="event.stopPropagation()" onchange="setCombatEntityTempHp(${safeId}, this.value, 'set')">
+                    </span>
                     <span style="font-size:11px; color:#d8b467;">🛡️ ${mob.ac || 14}</span>
                     <span style="display:inline-flex; align-items:center; gap:2px; font-size:11px; color:#8df596;" title="Iniciativa (Clique no dado para rolar)">
                         ⚡<input type="number" class="card-hp-input" style="width:30px; color:#8df596;" value="${mob.initiative || 0}" onclick="event.stopPropagation()" onchange="setCardInitiativeManual(${safeId}, this.value)">
@@ -1622,6 +1718,7 @@ function renderCombatHand() {
                     <div class="card-dmg-heal-row">
                         <button type="button" class="btn-card-dmg" onclick="applyCardMath(${safeId}, true)">- DANO</button>
                         <button type="button" class="btn-card-heal" onclick="applyCardMath(${safeId}, false)">+ CURA</button>
+                        <button type="button" class="btn-card-temp" onclick="applyCardTempMath(${safeId})" title="Conceder PV Temporário (aplica o maior valor entre atual e novo)">+ TEMP</button>
                     </div>
                 </div>
             </div>
@@ -1725,15 +1822,29 @@ function applyCardMath(id, isDamage) {
                 if (modRes && typeof modRes.amount === 'number') total = modRes.amount;
             }
 
-            const newHp = isDamage ? (mob.hp - total) : Math.min(mob.maxHp, mob.hp + total);
             mob.calc = "";
-            syncCombatEntityHp(mob.id, newHp, mob.maxHp);
+            applyCombatEntityDamageOrHeal(mob.id, Math.max(0, total), isDamage);
         } catch (e) {
             const disp = document.getElementById(`calc-disp-${mob.id}`);
             if (disp) disp.innerText = "Erro";
             mob.calc = "";
             saveLocalPersistence();
         }
+    }
+}
+
+function applyCardTempMath(id) {
+    const mob = combatCards.find(m => String(m.id) === String(id));
+    if (!mob || mob.calc === "") return;
+    try {
+        const clean = String(mob.calc).replace(/[^0-9+\-*/.()]/g, '');
+        const total = Math.floor(Function('return (' + clean + ')')());
+        if (isNaN(total)) return;
+        mob.calc = "";
+        setCombatEntityTempHp(mob.id, Math.max(0, total), 'grant');
+    } catch (e) {
+        mob.calc = "";
+        saveLocalPersistence();
     }
 }
 

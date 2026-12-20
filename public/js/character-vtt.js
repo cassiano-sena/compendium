@@ -99,6 +99,9 @@ function ensureCharacterExtendedFields(c) {
     if (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.ensureCharacterMediaFields) {
         CompendioCharMedia.ensureCharacterMediaFields(c);
     }
+    if (typeof CompendioSheetVault !== 'undefined' && CompendioSheetVault.ensureCharacterSheets) {
+        CompendioSheetVault.ensureCharacterSheets(c);
+    }
     return c;
 }
 
@@ -123,28 +126,44 @@ function applyCharacterDamageOrHeal(charId, isDamage) {
     const amount = Math.max(0, parseInt(inp?.value || '0', 10) || 0);
     if (!amount) return;
 
-    if (isDamage) {
-        let remaining = amount;
-        const curTemp = Number(c.hpTemp) || 0;
-        if (curTemp > 0) {
-            const absorbed = Math.min(curTemp, remaining);
-            c.hpTemp = curTemp - absorbed;
-            remaining -= absorbed;
-        }
-        c.hpCurrent = Math.max(0, (Number(c.hpCurrent) || 0) - remaining);
-        if (c.hpCurrent > 0) {
-            c.deathSaves = { successes: 0, failures: 0 };
-        }
-    } else {
-        c.hpCurrent = Math.min(Number(c.hpMax) || 10, (Number(c.hpCurrent) || 0) + amount);
-        if (c.hpCurrent > 0) {
-            c.deathSaves = { successes: 0, failures: 0 };
-        }
-    }
-
     if (inp) inp.value = '';
-    syncCombatEntityHp(charId, c.hpCurrent, c.hpMax);
+    if (typeof applyCombatEntityDamageOrHeal === 'function') {
+        applyCombatEntityDamageOrHeal(charId, amount, isDamage);
+    } else {
+        if (isDamage) {
+            let remaining = amount;
+            const curTemp = Number(c.hpTemp) || 0;
+            if (curTemp > 0) {
+                const absorbed = Math.min(curTemp, remaining);
+                c.hpTemp = curTemp - absorbed;
+                remaining -= absorbed;
+            }
+            c.hpCurrent = Math.max(0, (Number(c.hpCurrent) || 0) - remaining);
+        } else {
+            c.hpCurrent = Math.min(Number(c.hpMax) || 10, (Number(c.hpCurrent) || 0) + amount);
+        }
+        if (c.hpCurrent > 0) c.deathSaves = { successes: 0, failures: 0 };
+        syncCombatEntityHp(charId, c.hpCurrent, c.hpMax, c.hpTemp);
+    }
     showToast(`${isDamage ? '🩸 -' : '💚 +'}${amount} PV aplicado em ${c.name}!`);
+}
+
+function applyCharacterQuickTempHp(charId) {
+    const c = charactersData.find(x => x.id === charId);
+    if (!c || !canAccessFullCharacterSheet(c)) return;
+    ensureCharacterExtendedFields(c);
+    const inp = document.getElementById(`char-quick-hp-delta-${charId}`);
+    const amount = Math.max(0, parseInt(inp?.value || '0', 10) || 0);
+    if (!amount) return;
+    if (inp) inp.value = '';
+    const nextTemp = typeof setCombatEntityTempHp === 'function'
+        ? setCombatEntityTempHp(charId, amount, 'grant')
+        : Math.max(Number(c.hpTemp) || 0, amount);
+    if (typeof setCombatEntityTempHp !== 'function') {
+        c.hpTemp = nextTemp;
+        syncCombatEntityHp(charId, c.hpCurrent, c.hpMax, nextTemp);
+    }
+    showToast(`💧 PV Temporário de ${c.name}: ${nextTemp}!`);
 }
 
 function toggleCharacterInspiration(charId, checked) {
@@ -358,7 +377,7 @@ function shortRestCharacter(charId) {
         CompendioModAPI.runHooks('onShortRest', c);
     }
 
-    syncCombatEntityHp(charId, c.hpCurrent, c.hpMax);
+    syncCombatEntityHp(charId, c.hpCurrent, c.hpMax, 0);
     showToast(`⛺ Descanso Curto (${c.name}): +${heal} PV e recursos de descanso curto restaurados!`);
 }
 
@@ -402,7 +421,7 @@ function longRestCharacter(charId, silent = false) {
         CompendioModAPI.runHooks('onLongRest', c);
     }
 
-    syncCombatEntityHp(charId, c.hpCurrent, c.hpMax);
+    syncCombatEntityHp(charId, c.hpCurrent, c.hpMax, 0);
     if (!silent) {
         showToast(`🌙 Descanso Longo (${c.name}): PV (${rules.longRestHpPercent}%), +${recHD} DV, Magias e Recursos restaurados!`);
     }
@@ -486,6 +505,10 @@ function renderCharacterModule() {
     const activeOwnerShown = getOwnerShown(activeChar);
 
     if (!canAccessFullCharacterSheet(activeChar)) {
+        if (typeof CompendioSheetVault !== 'undefined' && CompendioSheetVault.renderSharedReadOnlyCharacterHtml) {
+            displayArea.innerHTML = CompendioSheetVault.renderSharedReadOnlyCharacterHtml(activeChar, testFilesDropdown);
+            return;
+        }
         const publicIconHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderCharacterAvatarThumbHtml)
             ? CompendioCharMedia.renderCharacterAvatarThumbHtml(activeChar, 42, '👁️')
             : '';
@@ -640,6 +663,9 @@ function renderCharacterModule() {
     const charMediaShowcaseHtml = (typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.renderShowcase)
         ? CompendioCharMedia.renderShowcase(activeChar, true)
         : '';
+    const charMultiSheetHtml = (typeof CompendioSheetVault !== 'undefined' && CompendioSheetVault.renderMultiSheetSectionHtml)
+        ? CompendioSheetVault.renderMultiSheetSectionHtml(activeChar, true)
+        : '';
 
     displayArea.innerHTML = `
         <div class="info-container" style="max-width:980px;">
@@ -670,6 +696,8 @@ function renderCharacterModule() {
             ${modBannerText ? `<div style="background:rgba(147,96,216,0.16); border:1px solid #9360d8; color:#e5cffc; border-radius:6px; padding:7px 12px; margin-bottom:12px; font-size:12px; font-weight:600;">🧩 ${escapeHtmlText(modBannerText)}</div>` : ''}
 
             ${charMediaShowcaseHtml}
+
+            ${charMultiSheetHtml}
 
             <!-- Dados Básicos -->
             <div class="form-section">
@@ -709,10 +737,11 @@ function renderCharacterModule() {
             <div class="form-section">
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px; border-bottom:1px solid #383a45; padding-bottom:6px;">
                     <h3 class="form-section-title" style="margin:0; border:none; padding:0;">Vitalidade, Iniciativa, Percepção & Dados de Vida</h3>
-                    <div style="display:flex; align-items:center; gap:6px;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                         <input type="number" id="char-quick-hp-delta-${activeChar.id}" class="form-control" style="width:75px; padding:3px 6px; font-size:12px;" placeholder="Qtd PV" min="1" onkeydown="if(event.key==='Enter'){applyCharacterDamageOrHeal('${activeChar.id}', true);}">
                         <button type="button" class="btn-card-dmg" style="padding:4px 10px;" onclick="applyCharacterDamageOrHeal('${activeChar.id}', true)">🩸 - Dano</button>
                         <button type="button" class="btn-card-heal" style="padding:4px 10px;" onclick="applyCharacterDamageOrHeal('${activeChar.id}', false)">💚 + Cura</button>
+                        <button type="button" class="btn-card-temp" style="padding:4px 10px;" onclick="applyCharacterQuickTempHp('${activeChar.id}')" title="Conceder PV Temporário (absorve dano antes do PV real)">💧 + Temp</button>
                     </div>
                 </div>
                 <div class="form-grid-3">
@@ -2076,7 +2105,13 @@ function adjustTabletopTokenHp(tokenId, delta) {
         showToast('⚠️ Apenas o jogador dono ou o Mestre pode alterar este token.');
         return;
     }
-    const nextHp = Math.max(0, Math.min(tok.hpMax, (Number(tok.hpCurrent) || 0) + delta));
+    const n = Number(delta) || 0;
+    if (!n) return;
+    if (typeof applyCombatEntityDamageOrHeal === 'function') {
+        applyCombatEntityDamageOrHeal(tok.id, Math.abs(n), n < 0);
+        return;
+    }
+    const nextHp = Math.max(0, Math.min(tok.hpMax, (Number(tok.hpCurrent) || 0) + n));
     syncCombatEntityHp(tok.id, nextHp, tok.hpMax);
 }
 
@@ -2088,6 +2123,19 @@ function snapTokenCoordsToGrid(wx, wy, tok) {
         x: Math.max(0, Math.round(m.ox + col * m.gx + 3)),
         y: Math.max(0, Math.round(m.oy + row * m.gy + 3))
     };
+}
+
+function _formatTokenVitalsBadge(tok, canSeeHp, canSeeAc, includeAc = false) {
+    if (!tok) return '';
+    const hpCur = Math.max(0, Number(tok.hpCurrent) || 0);
+    const hpMax = Math.max(1, Number(tok.hpMax) || 1);
+    const hpTemp = Math.max(0, Number(tok.hpTemp) || 0);
+    const hpStr = canSeeHp
+        ? `${hpCur}${hpTemp > 0 ? `+${hpTemp}` : ''}/${hpMax}${includeAc ? ' PV' : ''}`
+        : describeQualitativeHealth(tok.hpCurrent, tok.hpMax, tok.type);
+    if (!includeAc) return hpStr;
+    const acPart = canSeeAc ? `CA ${tok.ac || '?'}` : '';
+    return acPart ? `${hpStr} (${acPart})` : hpStr;
 }
 
 function updateTabletopTokenDom(tokenId) {
@@ -2110,14 +2158,35 @@ function updateTabletopTokenDom(tokenId) {
     el.classList.toggle('is-locked-token', Boolean(tok.locked));
     el.classList.toggle('is-hidden-token', Boolean(tok.hiddenFromPlayers));
     el.classList.toggle('selected-token', String(tok.id) === String(selectedTabletopTokenId));
+    const showHp = canSeeTokenExactStats(tok, 'hp');
     const hpEl = el.querySelector('.tt-token-hp');
     if (hpEl) {
         if (tok.type === 'gold') hpEl.textContent = `🪙 ${Number(tok.goldAmount) || 0} PO`;
         else if (tok.type === 'chest') hpEl.textContent = formatChestSummaryText(tok, isGm, 'badge');
         else if (tok.type === 'item') hpEl.textContent = '⚔️ Item';
-        else {
-            const showExact = canSeeTokenExactStats(tok);
-            hpEl.textContent = showExact ? `${tok.hpCurrent}/${tok.hpMax}` : describeQualitativeHealth(tok.hpCurrent, tok.hpMax, tok.type);
+        else hpEl.textContent = _formatTokenVitalsBadge(tok, showHp, false, false);
+    }
+    const barEl = el.querySelector('.tt-token-hp-bar');
+    if (barEl) {
+        const maxHp = Math.max(1, Number(tok.hpMax) || 1);
+        const curHp = Math.max(0, Number(tok.hpCurrent) || 0);
+        const curTemp = Math.max(0, Number(tok.hpTemp) || 0);
+        const ratio = Math.max(0, Math.min(1, curHp / maxHp));
+        const fillEl = barEl.querySelector('.tt-token-hp-fill');
+        if (fillEl) {
+            fillEl.style.width = `${Math.round(ratio * 100)}%`;
+            fillEl.style.background = ratio > 0.55 ? '#66bb6a' : (ratio > 0.25 ? '#ffa726' : '#ef5350');
+        }
+        let tempEl = barEl.querySelector('.tt-token-hp-temp-fill');
+        if (showHp && curTemp > 0) {
+            if (!tempEl) {
+                tempEl = document.createElement('div');
+                tempEl.className = 'tt-token-hp-temp-fill';
+                barEl.appendChild(tempEl);
+            }
+            tempEl.style.width = `${Math.min(100, Math.round((curTemp / maxHp) * 100))}%`;
+        } else if (tempEl) {
+            tempEl.remove();
         }
     }
     const imgEl = el.querySelector('.tt-token-img');
@@ -2133,9 +2202,13 @@ function updateTabletopTokenDom(tokenId) {
             imgEl.setAttribute('style', CompendioCharMedia.buildFramedImgStyleCss(tok.imgFit));
         }
     }
-    if (tok.imgFit && tok.imgFit.ringColor) {
-        el.style.borderColor = tok.imgFit.ringColor;
-    }
+    const linkedPc = (tok.type === 'pc' && tok.refId && typeof charactersData !== 'undefined')
+        ? charactersData.find(c => c && c.id === tok.refId)
+        : null;
+    const ownerColor = (tok.type === 'pc' && tok.ownerId && typeof getPlayerColor === 'function') ? getPlayerColor(tok.ownerId) : '';
+    const ringColor = (tok.imgFit && tok.imgFit.ringColor) || (linkedPc?.tokenFit?.ringColor) || ownerColor || '';
+    el.style.borderColor = ringColor || '';
+    el.style.boxShadow = ringColor ? `0 0 10px ${ringColor}66` : '';
     return true;
 }
 
@@ -4724,6 +4797,7 @@ function sendCharacterToTabletop(charId, opts = {}) {
             y: freePos.y,
             hpCurrent: c.hpCurrent,
             hpMax: c.hpMax,
+            hpTemp: Math.max(0, Number(c.hpTemp) || 0),
             ac: c.ac,
             sizeSquares: 1,
             imgSrc: vis.tokenSrc || '',
@@ -4823,12 +4897,20 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
     const initMod = isItemCat ? 0 : meta.initMod;
 
     let imgSrc = '';
-    if (typeof resolveBestTokenImageSrc === 'function' && meta.tokenCandidates.length) {
+    const customTokRaw = loadedJson?.customToken || entry?.customToken || '';
+    const vfMap = (typeof virtualFiles !== 'undefined' && virtualFiles) ? virtualFiles : {};
+    if (customTokRaw) {
+        imgSrc = vfMap[customTokRaw] || customTokRaw;
+    } else if (typeof resolveBestTokenImageSrc === 'function' && meta.tokenCandidates.length) {
         imgSrc = await resolveBestTokenImageSrc(meta.tokenCandidates);
     }
     if (!imgSrc && entry?.path && isImagePath(entry.path, entry.tipo)) {
         imgSrc = resolveRenderableImageSrc(entry.path, entry.inlineContent);
     }
+    const rawFit = loadedJson?.customTokenFit || entry?.customTokenFit || null;
+    const imgFit = (rawFit && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.normalizeMediaFit)
+        ? CompendioCharMedia.normalizeMediaFit(rawFit, 'token')
+        : null;
 
     const tokenType = isItemCat ? 'item' : (cat === 'npcs' ? 'npc' : 'monster');
     const center = getTabletopCameraCenterWorld();
@@ -4849,10 +4931,12 @@ async function spawnCompendiumEntityToken(cat, groupKey, itemKey, fallbackTitle 
         y: freePos.y,
         hpCurrent: hp,
         hpMax: hp,
+        hpTemp: 0,
         ac,
         initMod,
         sizeSquares,
-        imgSrc
+        imgSrc,
+        ...(imgFit ? { imgFit } : {})
     };
 
     if (opts && opts.placeInteractive) {
@@ -5042,14 +5126,15 @@ function renderTokenDrawerPanelHtml(isGm) {
         let matchCount = 0;
         const cardsHtml = visibleTokens.map(t => {
             const icon = t.type === 'pc' ? '🛡️' : (t.type === 'gold' ? '🪙' : (t.type === 'chest' ? '🧰' : (t.type === 'item' ? '⚔️' : (t.type === 'npc' ? '🧙‍♂️' : '🐉'))));
-            const showExact = typeof canSeeTokenExactStats === 'function' ? canSeeTokenExactStats(t) : isGm;
+            const showHp = typeof canSeeTokenExactStats === 'function' ? canSeeTokenExactStats(t, 'hp') : isGm;
+            const showAc = typeof canSeeTokenExactStats === 'function' ? canSeeTokenExactStats(t, 'ac') : isGm;
             const sub = t.type === 'gold'
                 ? `${Number(t.goldAmount) || 0} PO${t.locked ? ' 🔒' : ''}`
                 : (t.type === 'chest'
                     ? formatChestSummaryText(t, isGm, 'drawer')
                     : (t.type === 'item'
                         ? '📦 Objeto/Item'
-                        : (showExact ? `${t.hpCurrent}/${t.hpMax} PV · CA ${t.ac || '?'}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
+                        : _formatTokenVitalsBadge(t, showHp, showAc, true)));
             const canDel = CompendioNetAdapter.canControlEntity(t.ownerId);
             const isVis = matchesSearch(t.name);
             if (isVis) matchCount++;
@@ -5869,7 +5954,9 @@ async function lootChestItem(tokenId, itemId) {
 function buildSelectedControlBarHtml(isGm) {
     const selectedTok = tabletopState.tokens.find(t => String(t.id) === String(selectedTabletopTokenId));
     if (selectedTok && isTokenVisibleToCurrentUser(selectedTok)) {
-        const showExact = canSeeTokenExactStats(selectedTok);
+        const showHp = canSeeTokenExactStats(selectedTok, 'hp');
+        const showAc = canSeeTokenExactStats(selectedTok, 'ac');
+        const showFull = canSeeTokenExactStats(selectedTok, 'full');
         const canCtrl = CompendioNetAdapter.canControlEntity(selectedTok.ownerId);
         const sq = Number(selectedTok.sizeSquares) || 1;
         const hpDisplay = selectedTok.type === 'gold'
@@ -5878,12 +5965,16 @@ function buildSelectedControlBarHtml(isGm) {
                 ? formatChestSummaryText(selectedTok, isGm, 'bar')
                 : (selectedTok.type === 'item'
                     ? '📦 Objeto/Item'
-                    : (showExact ? `${selectedTok.hpCurrent}/${selectedTok.hpMax} PV (CA ${selectedTok.ac || '?'})` : describeQualitativeHealth(selectedTok.hpCurrent, selectedTok.hpMax, selectedTok.type))));
-        const gmRevealBtn = (isGm && selectedTok.category && selectedTok.itemKey)
-            ? `<button type="button" class="btn-mini" onclick="setEntityGlobalKnowledge('${selectedTok.category}', '${selectedTok.itemKey}', 'studied')" title="Revelar PV exato e Ficha completa para os jogadores">📖 Revelar</button>`
+                    : _formatTokenVitalsBadge(selectedTok, showHp, showAc, true)));
+        const safeTid = `'${String(selectedTok.id).replace(/'/g, "\\'")}'`;
+        const gmStudyBtn = isGm
+            ? `<button type="button" class="btn-mini" onclick="openTokenStudyModal(${safeTid})" title="Gerenciar o que cada jogador conhece deste token (Vida, CA, Itens, Ações, Ficha)">🎓 Estudo/Revelar</button>`
             : '';
-        const playerStudyBtn = (!isGm && !showExact && selectedTok.category && selectedTok.itemKey)
-            ? `<button type="button" class="btn-mini" onclick="CompendioNetAdapter.sendStudyRequest('${selectedTok.category}:${selectedTok.itemKey}', '${escapeHtmlText(selectedTok.name)}')">🔍 Estudar</button>`
+        const playerStudyBtn = (!isGm && selectedTok.type !== 'pc')
+            ? `<button type="button" class="btn-mini" onclick="openTokenStudyModal(${safeTid})" title="${showFull ? 'Ver informações estudadas deste token' : 'Solicitar estudo específico (Vida, CA, Itens, Ações) ao Mestre'}">${showFull ? '📖 Info Estudada' : '🔍 Estudar...'}</button>`
+            : '';
+        const tokenAdjustBtn = ((isGm || canCtrl) && selectedTok.type !== 'gold' && selectedTok.type !== 'chest' && typeof CompendioCharMedia !== 'undefined' && CompendioCharMedia.openTokenStudio)
+            ? `<button type="button" class="btn-mini" onclick="CompendioCharMedia.openTokenStudio(${safeTid})" title="Enviar imagem/GIF ou ajeitar enquadramento, zoom e cor da borda deste Token">🎛️ Ajeitar Token</button>`
             : '';
         const visBtn = isGm
             ? `<button type="button" class="btn-mini ${selectedTok.hiddenFromPlayers ? 'is-active' : ''}" onclick="toggleTabletopTokenVisibility('${selectedTok.id}')" title="Ocultar ou mostrar este token para jogadores">${selectedTok.hiddenFromPlayers ? '🙈 Oculto' : '👁️ Visível'}</button>`
@@ -5908,8 +5999,9 @@ function buildSelectedControlBarHtml(isGm) {
                     ? `<button type="button" class="btn-summon-card" style="padding:3px 8px; font-size:11px;" onclick="openInteractiveTokenModal('${selectedTok.id}')">${selectedTok.type === 'gold' ? '🪙 Coletar/Editar' : '🧰 Abrir Baú'}</button>`
                     : `<button type="button" class="btn-mini" onclick="openSheetFromTabletopToken('${selectedTok.id}')" title="Abrir Ficha deste token">📄 Ficha</button>`}
                 ${isCombatant ? `<button type="button" class="btn-mini" onclick="if(typeof openCombatRuneForToken==='function') openCombatRuneForToken('${selectedTok.id}')" title="Abrir/focar este combatente na Runa de Combate">🔮 Runa</button>` : ''}
-                ${gmRevealBtn}
+                ${gmStudyBtn}
                 ${playerStudyBtn}
+                ${tokenAdjustBtn}
                 ${visBtn}
                 ${lockBtn}
                 ${(canCtrl && isCombatant) ? `
@@ -5919,6 +6011,9 @@ function buildSelectedControlBarHtml(isGm) {
                         <option value="3" ${sq === 3 ? 'selected' : ''}>3x3 (E)</option>
                         <option value="4" ${sq === 4 ? 'selected' : ''}>4x4 (I)</option>
                     </select>
+                    <label style="display:inline-flex; align-items:center; gap:2px; font-size:11px; color:#4fc3f7;" title="PV Temporário (absorve dano primeiro)">
+                        💧<input type="number" min="0" class="card-hp-input" style="width:38px; color:#4fc3f7;" value="${Math.max(0, Number(selectedTok.hpTemp) || 0)}" onchange="if(typeof setCombatEntityTempHp==='function'){setCombatEntityTempHp(${safeTid}, this.value, 'set');}">
+                    </label>
                     <button type="button" class="btn-mini" onclick="adjustTabletopTokenHp('${selectedTok.id}', -5)">-5</button>
                     <button type="button" class="btn-mini" onclick="adjustTabletopTokenHp('${selectedTok.id}', -1)">-1</button>
                     <button type="button" class="btn-mini" onclick="adjustTabletopTokenHp('${selectedTok.id}', 1)">+1</button>
@@ -6118,12 +6213,13 @@ function renderTabletopModule() {
         listEl.innerHTML = visibleTokens.map(t => {
             const isSel = t.id === selectedTabletopTokenId ? 'active' : '';
             const icon = t.type === 'pc' ? '🛡️' : (t.type === 'gold' ? '🪙' : (t.type === 'chest' ? '🧰' : (t.type === 'item' ? '⚔️' : (t.type === 'npc' ? '🧙‍♂️' : '🐉'))));
-            const showExact = canSeeTokenExactStats(t);
+            const showHp = canSeeTokenExactStats(t, 'hp');
+            const showAc = canSeeTokenExactStats(t, 'ac');
             const statusText = t.type === 'gold'
                 ? `${Number(t.goldAmount) || 0} PO`
                 : (t.type === 'chest'
                     ? formatChestSummaryText(t, isGm, 'list')
-                    : (t.type === 'item' ? 'Item' : (showExact ? `${t.hpCurrent}/${t.hpMax}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
+                    : (t.type === 'item' ? 'Item' : _formatTokenVitalsBadge(t, showHp, showAc, showAc)));
             const canDel = CompendioNetAdapter.canControlEntity(t.ownerId);
             return `
                 <li class="list-item ${isSel}" data-title="${escapeHtmlText(String(t.name || 'Token').toLowerCase())}" onclick="selectTabletopToken('${escapeHtmlText(t.id)}')">
@@ -6186,21 +6282,23 @@ function renderTabletopModule() {
         const footprint = Math.max(1, Number(t.sizeSquares) || 1);
         const sz = Math.max(24, (gmMetrics.gx * footprint) - 6);
         const canMove = isTokenMovableByCurrentUser(t);
-        const showExact = canSeeTokenExactStats(t);
+        const showExact = canSeeTokenExactStats(t, 'hp');
         const badgeText = t.type === 'gold'
             ? `🪙 ${Number(t.goldAmount) || 0} PO`
             : (t.type === 'chest'
                 ? formatChestSummaryText(t, isGm, 'badge')
                 : (t.type === 'item'
                     ? '⚔️ Item'
-                    : (showExact ? `${t.hpCurrent}/${t.hpMax}` : describeQualitativeHealth(t.hpCurrent, t.hpMax, t.type))));
+                    : _formatTokenVitalsBadge(t, showExact, false, false)));
         const isCombatantTok = t.type === 'pc' || t.type === 'monster' || t.type === 'npc';
         const hpMaxNum = Math.max(1, Number(t.hpMax) || 1);
         const hpCurNum = Math.max(0, Number(t.hpCurrent) || 0);
+        const hpTempNum = Math.max(0, Number(t.hpTemp) || 0);
         const hpRatio = Math.max(0, Math.min(1, hpCurNum / hpMaxNum));
+        const tempRatio = (showExact && hpTempNum > 0) ? Math.min(1, hpTempNum / hpMaxNum) : 0;
         const hpBarColor = hpRatio > 0.55 ? '#66bb6a' : (hpRatio > 0.25 ? '#ffa726' : '#ef5350');
         const hpBarHtml = isCombatantTok
-            ? `<div class="tt-token-hp-bar"><div class="tt-token-hp-fill" style="width:${Math.round(hpRatio * 100)}%; background:${hpBarColor};"></div></div>`
+            ? `<div class="tt-token-hp-bar"><div class="tt-token-hp-fill" style="width:${Math.round(hpRatio * 100)}%; background:${hpBarColor};"></div>${tempRatio > 0 ? `<div class="tt-token-hp-temp-fill" style="width:${Math.round(tempRatio * 100)}%;"></div>` : ''}</div>`
             : '';
         const isLootTok = (t.type === 'gold' || t.type === 'chest');
         const imgCandidates = isLootTok
@@ -6379,6 +6477,11 @@ function renderTabletopModule() {
                 </div>
                 <div id="tt-selection-bar-root">${buildSelectedControlBarHtml(isGm)}</div>
                 <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                    ${(isGm && Array.isArray(window.pendingStudyRequests) && window.pendingStudyRequests.length > 0) ? `
+                        <button type="button" id="tt-pending-study-btn" class="btn-summon-card" style="padding:3px 9px; font-size:11px; animation:ttActiveTurnPulse 1.8s infinite;" onclick="openPendingStudyRequestsModal()" title="Pedidos de Estudo específico aguardando decisão do Mestre">
+                            🖐️ Estudo (${window.pendingStudyRequests.length})
+                        </button>
+                    ` : ''}
                     <span id="tt-online-count-badge" style="font-size:11px; color:#8df596; background:#162419; border:1px solid #3c6e43; padding:3px 7px; border-radius:4px; cursor:pointer;" onclick="openMultiplayerRoomModal('room')" title="Jogadores sincronizados em tempo real">
                         📡 ${onlineCount}/${maxP} Online | 👤 ${escapeHtmlText(playerShownName)}
                     </span>
@@ -6491,4 +6594,543 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
             window.ttActiveInteraction = null;
         }
     });
+}
+
+/* =========================================================================
+   AÇÃO ESTUDAR ESPECÍFICA DE TOKEN (Vida, CA, Itens, Ações, Atributos, Ficha)
+   ========================================================================= */
+const TOKEN_STUDY_ASPECTS = [
+    { id: 'hp', icon: '❤️', label: 'Vida / PV', desc: 'Pontos de vida exatos, máximos e PV temporários' },
+    { id: 'ac', icon: '🛡️', label: 'CA & Defesas', desc: 'Classe de Armadura, deslocamento, resistências e imunidades' },
+    { id: 'items', icon: '🎒', label: 'Itens & Saque', desc: 'Equipamentos carregados, itens notáveis, chaves e tesouros' },
+    { id: 'actions', icon: '⚔️', label: 'Ataques & Ações', desc: 'Principais golpes, habilidades, magias e traços' },
+    { id: 'stats', icon: '📊', label: 'Atributos & Testes', desc: 'Atributos base, salvamentos, sentidos e ND' },
+    { id: 'full', icon: '📖', label: 'Estudo Completo', desc: 'Libera todas as informações acima + Ficha completa' }
+];
+
+window.pendingStudyRequests = window.pendingStudyRequests || [];
+window._activeTokenStudyModalId = null;
+
+function _ensureTokenStudyModalBackdrop() {
+    if (typeof document === 'undefined') return null;
+    let backdrop = document.getElementById('token-study-modal-backdrop');
+    if (!backdrop) {
+        backdrop = document.createElement('div');
+        backdrop.id = 'token-study-modal-backdrop';
+        backdrop.className = 'modal-backdrop';
+        backdrop.onclick = (ev) => {
+            if (ev.target === backdrop) closeTokenStudyModal();
+        };
+        backdrop.innerHTML = `<div class="studio-modal" style="max-width:780px; width:min(95vw,780px);"><div id="token-study-modal-content"></div></div>`;
+        document.body?.appendChild(backdrop);
+    }
+    return backdrop;
+}
+
+function closeTokenStudyModal() {
+    window._activeTokenStudyModalId = null;
+    document.getElementById('token-study-modal-backdrop')?.classList.remove('open');
+}
+
+function enqueueIncomingStudyRequest(req) {
+    if (!req || !req.entityKey) return;
+    if (!_isVttEffectiveGm()) return;
+    const reqId = req.requestId || req.id || `study-${req.playerId || 'p'}-${req.tokenId || req.entityKey}-${Date.now()}`;
+    if (!Array.isArray(window.pendingStudyRequests)) window.pendingStudyRequests = [];
+    if (window.pendingStudyRequests.some(r => r.requestId === reqId)) return;
+
+    window.pendingStudyRequests.unshift({
+        requestId: reqId,
+        playerId: req.playerId || '',
+        playerName: req.playerName || 'Jogador',
+        entityKey: req.entityKey || '',
+        entityTitle: req.entityTitle || req.entityKey || 'Token',
+        tokenId: req.tokenId || '',
+        aspects: Array.isArray(req.aspects) && req.aspects.length ? req.aspects.slice() : ['full'],
+        aspectLabels: Array.isArray(req.aspectLabels) ? req.aspectLabels.slice() : [],
+        rollSummary: req.rollSummary || '',
+        note: req.note || '',
+        at: req.at || Date.now()
+    });
+    if (window.pendingStudyRequests.length > 25) {
+        window.pendingStudyRequests = window.pendingStudyRequests.slice(0, 25);
+    }
+    if (typeof activeModule !== 'undefined' && activeModule === 'tabletop') {
+        renderTabletopModule();
+    }
+}
+window.enqueueIncomingStudyRequest = enqueueIncomingStudyRequest;
+
+function _stripInlineTagsClean(raw) {
+    if (!raw) return '';
+    if (typeof cleanTags === 'function') return String(cleanTags(String(raw))).replace(/\s+/g, ' ').trim();
+    return String(raw).replace(/\{@\w+\s+([^}|]+)(?:\|[^}]*)?\}/g, '$1').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+async function _extractTokenStudySummaryMap(tok) {
+    const out = Object.assign({}, tok.studyCache || {});
+    const hpTempNum = Math.max(0, Number(tok.hpTemp) || 0);
+    out.hp = `${tok.hpCurrent}/${tok.hpMax} PV${hpTempNum > 0 ? ` (+${hpTempNum} PV Temp)` : ''} (${describeQualitativeHealth(tok.hpCurrent, tok.hpMax, tok.type)})`;
+
+    if (tok.type === 'chest') {
+        const gVal = Number(tok.chestGold) || 0;
+        const itemsList = Array.isArray(tok.chestItems) ? tok.chestItems : [];
+        const itemLines = itemsList.map(it => `• ${it.qty > 1 ? `${it.qty}x ` : ''}${it.title || it.name}`);
+        if (gVal > 0) itemLines.unshift(`• 🪙 ${gVal} PO`);
+        out.items = [tok.studyNotes?.items, ...itemLines].filter(Boolean).join('\n') || 'Baú vazio no momento.';
+        out.ac = `CA ${tok.ac || 15} (Baú${tok.locked ? ' · 🔒 Trancado' : ' · 🔓 Destrancado'})`;
+        return out;
+    }
+    if (tok.type === 'gold') {
+        out.items = `🪙 ${Number(tok.goldAmount) || 0} PO (${tok.name})`;
+        return out;
+    }
+
+    let rawJson = null;
+    let rawHtml = '';
+    if (tok.category && tok.itemKey && typeof compendioData !== 'undefined') {
+        const entry = _findCompendiumEntry(compendioData[tok.category] || {}, tok.groupKey || '', tok.itemKey);
+        if (entry) {
+            let txt = entry.inlineContent || '';
+            if (!txt && typeof loadCompendiumEntryRawText === 'function') {
+                try { txt = await loadCompendiumEntryRawText(entry, tok.category, tok.itemKey); } catch (e) {}
+            }
+            if (txt) {
+                if (entry.tipo === 'json' || /^\s*[{[]/.test(txt)) {
+                    try { rawJson = typeof parseJsonWithFallback === 'function' ? parseJsonWithFallback(txt, entry.path) : JSON.parse(txt); } catch (e) {}
+                } else {
+                    rawHtml = txt;
+                }
+            }
+        }
+    }
+
+    const customItemsNote = tok.studyNotes?.items ? String(tok.studyNotes.items).trim() : '';
+    const customGeneralNote = tok.studyNotes?.general ? String(tok.studyNotes.general).trim() : '';
+
+    if (rawJson) {
+        const acDisp = Array.isArray(rawJson.ac)
+            ? rawJson.ac.map(a => (typeof a === 'object' ? `${a.ac}${a.from ? ` (${_stripInlineTagsClean(a.from.join(', '))})` : ''}` : a)).join(' / ')
+            : (tok.ac || rawJson.ac || '?');
+        const speedDisp = typeof rawJson.speed === 'object'
+            ? Object.entries(rawJson.speed).map(([k, v]) => `${k} ${typeof v === 'object' ? JSON.stringify(v) : v}`).join(', ')
+            : (rawJson.speed || '');
+        const resistArr = []
+            .concat(Array.isArray(rawJson.resist) ? rawJson.resist : [])
+            .concat(Array.isArray(rawJson.immune) ? rawJson.immune.map(x => `Imune: ${typeof x === 'string' ? x : (x.immune || []).join(', ')}`) : []);
+        out.ac = `CA ${acDisp}${speedDisp ? ` · Deslocamento: ${speedDisp}` : ''}${resistArr.length ? `\nDefesas: ${resistArr.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(', ')}` : ''}`;
+
+        const gearArr = [].concat(rawJson.gear || [], rawJson.attachedItems || []);
+        const traitItems = [];
+        for (const list of [rawJson.action, rawJson.trait, rawJson.legendary]) {
+            if (!Array.isArray(list)) continue;
+            list.forEach(a => {
+                if (a?.name && /\b(espada|adaga|foice|machado|arco|lança|cajado|escudo|armadura|anel|coroa|amuleto|balde|manto|sword|dagger|axe|bow|staff|shield|armor|ring|crown|robe|wand|key|chave|poção|potion)\b/i.test(String(a.name))) {
+                    traitItems.push(a.name);
+                }
+            });
+        }
+        const extractedItems = [...new Set([...gearArr.map(x => typeof x === 'string' ? _stripInlineTagsClean(x) : (x?.item || x?.displayName || '')), ...traitItems])].filter(Boolean);
+        if (tok.type === 'item' && Array.isArray(rawJson.entries)) {
+            extractedItems.push(...rawJson.entries.slice(0, 4).map(e => _stripInlineTagsClean(typeof e === 'string' ? e : '')).filter(Boolean));
+        }
+        out.items = [customItemsNote, extractedItems.length ? `Identificados: ${extractedItems.join(' • ')}` : ''].filter(Boolean).join('\n')
+            || 'Sem itens especiais listados (o Mestre pode anotar itens extras para este token).';
+
+        const actNames = (Array.isArray(rawJson.action) ? rawJson.action : []).slice(0, 5).map(a => `• ${a.name}: ${_stripInlineTagsClean((a.entries || []).slice(0, 1).join(' ')).slice(0, 140)}`);
+        const traitNames = (Array.isArray(rawJson.trait) ? rawJson.trait : []).slice(0, 3).map(a => `• [Traço] ${a.name}`);
+        out.actions = [...actNames, ...traitNames].join('\n') || 'Nenhuma ação registrada.';
+
+        const ab = ['str', 'dex', 'con', 'int', 'wis', 'cha'].map(k => `${k.toUpperCase()} ${rawJson[k] ?? 10} (${formatSigned(calcAbilityMod(rawJson[k] ?? 10))})`).join(' · ');
+        const crVal = typeof rawJson.cr === 'object' ? rawJson.cr.cr : (rawJson.cr || '?');
+        const sensesStr = Array.isArray(rawJson.senses) ? rawJson.senses.join(', ') : (rawJson.senses || '');
+        out.stats = `${ab}\nND/CR: ${crVal}${sensesStr ? ` · Sentidos: ${sensesStr}` : ''}`;
+    } else if (rawHtml) {
+        const cleanTxt = rawHtml.replace(/<[^>]+>/g, '\n').replace(/\n+/g, '\n');
+        const acM = cleanTxt.match(/(?:Armor Class|Classe de Armadura|CA|AC)\s*[:\-]?\s*([^\n]{1,60})/i);
+        const spM = cleanTxt.match(/(?:Speed|Deslocamento)\s*[:\-]?\s*([^\n]{1,60})/i);
+        const resM = cleanTxt.match(/(?:Damage Resistances|Resistências a Dano|Damage Immunities|Imunidades)\s*[:\-]?\s*([^\n]{1,120})/i);
+        out.ac = `CA ${acM ? acM[1].trim() : (tok.ac || '?')}${spM ? ` · Desloc.: ${spM[1].trim()}` : ''}${resM ? `\nDefesas: ${resM[1].trim()}` : ''}`;
+
+        const itemsHits = [];
+        if (customItemsNote) itemsHits.push(customItemsNote);
+        const itemMatches = [...rawHtml.matchAll(/class="trait-title"[^>]*>([^<]+)<\/span>/gi)].map(m => m[1].trim())
+            .filter(t => /\b(espada|adaga|foice|machado|arco|lança|cajado|escudo|armadura|anel|coroa|amuleto|balde|sword|blade|scythe|bucket|cloak|ring|armor|key)\b/i.test(t));
+        if (itemMatches.length) itemsHits.push(`Identificados: ${[...new Set(itemMatches)].join(' • ')}`);
+        out.items = itemsHits.join('\n') || 'Sem equipamentos destacados (o Mestre pode anotar itens específicos).';
+
+        const actMatches = [...rawHtml.matchAll(/class="trait-title"[^>]*>([^<]+)<\/span>([^<]{0,140})/gi)]
+            .slice(0, 6)
+            .map(m => `• ${m[1].trim()} ${_stripInlineTagsClean(m[2]).slice(0, 110)}`);
+        out.actions = actMatches.join('\n') || 'Consulte o Mestre para detalhes das habilidades.';
+
+        const abMatches = [...rawHtml.matchAll(/<td[^>]*>\s*(\d{1,2}\s*\([+\-]?\d+\))\s*<\/td>/gi)].slice(0, 6).map(m => m[1].trim());
+        const lbls = ['FOR', 'DES', 'CON', 'INT', 'SAB', 'CAR'];
+        const abStr = abMatches.length === 6 ? abMatches.map((v, i) => `${lbls[i]} ${v}`).join(' · ') : '';
+        const crM = cleanTxt.match(/(?:Challenge|CR|ND)\s*[:\-]?\s*([^\n]{1,30})/i);
+        out.stats = `${abStr || 'Atributos disponíveis na Ficha.'}${crM ? `\nND/Challenge: ${crM[1].trim()}` : ''}`;
+    } else {
+        out.ac = `CA ${tok.ac || '?'}`;
+        out.items = customItemsNote || 'Sem itens listados.';
+        out.actions = customGeneralNote || 'Ações disponíveis apenas após estudo completo ou nota do Mestre.';
+        out.stats = 'Sem ficha vinculada do Compêndio.';
+    }
+    if (customGeneralNote) out.fullNote = customGeneralNote;
+    return out;
+}
+
+async function grantTokenStudyAspects(tokenId, aspectIds, targetPlayerId = 'global', grant = true) {
+    if (!_isVttEffectiveGm()) {
+        showToast('🔒 Apenas o Mestre pode liberar informações de estudo.');
+        return false;
+    }
+    const tok = tabletopState?.tokens?.find(t => t && String(t.id) === String(tokenId));
+    if (!tok) return false;
+    if (!tok.studiedAspects || typeof tok.studiedAspects !== 'object') {
+        tok.studiedAspects = { global: [], players: {} };
+    }
+    if (!Array.isArray(tok.studiedAspects.global)) tok.studiedAspects.global = [];
+    if (!tok.studiedAspects.players || typeof tok.studiedAspects.players !== 'object') tok.studiedAspects.players = {};
+
+    const ids = Array.isArray(aspectIds) ? aspectIds.filter(Boolean) : [aspectIds].filter(Boolean);
+    if (targetPlayerId === 'global') {
+        const set = new Set(tok.studiedAspects.global);
+        ids.forEach(a => { if (grant) set.add(a); else set.delete(a); });
+        tok.studiedAspects.global = Array.from(set);
+    } else {
+        const cur = Array.isArray(tok.studiedAspects.players[targetPlayerId]) ? tok.studiedAspects.players[targetPlayerId] : [];
+        const set = new Set(cur);
+        ids.forEach(a => { if (grant) set.add(a); else set.delete(a); });
+        tok.studiedAspects.players[targetPlayerId] = Array.from(set);
+    }
+
+    if (grant) {
+        const summaryMap = await _extractTokenStudySummaryMap(tok);
+        tok.studyCache = Object.assign({}, tok.studyCache || {}, summaryMap);
+        if (ids.includes('full') && tok.category && tok.itemKey && typeof getEntityKnowledgeRecord === 'function') {
+            const rec = getEntityKnowledgeRecord(tok.category, tok.itemKey, true);
+            if (targetPlayerId === 'global') rec.globalLevel = 'studied';
+            else {
+                if (!rec.playerLevels) rec.playerLevels = {};
+                rec.playerLevels[targetPlayerId] = 'studied';
+            }
+            if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastKnowledge) {
+                CompendioNetAdapter.broadcastKnowledge();
+            }
+        }
+    }
+
+    saveLocalPersistence();
+    if (typeof CompendioNetAdapter !== 'undefined' && typeof CompendioNetAdapter.broadcastTokenDelta === 'function') {
+        CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
+    } else if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTabletop) {
+        CompendioNetAdapter.broadcastTabletop();
+    }
+
+    updateTabletopTokenDom(tok.id);
+    updateTabletopSelectionUI();
+    if (typeof refreshTabletopInitiativeWidget === 'function') refreshTabletopInitiativeWidget();
+    if (window._activeTokenStudyModalId === tok.id) {
+        renderTokenStudyModal(tok.id);
+    }
+    return true;
+}
+
+function saveTokenStudyNotes(tokenId, field, value) {
+    if (!_isVttEffectiveGm()) return;
+    const tok = tabletopState?.tokens?.find(t => t && String(t.id) === String(tokenId));
+    if (!tok) return;
+    if (!tok.studyNotes || typeof tok.studyNotes !== 'object') tok.studyNotes = {};
+    tok.studyNotes[field] = String(value || '');
+    _extractTokenStudySummaryMap(tok).then(summaryMap => {
+        tok.studyCache = Object.assign({}, tok.studyCache || {}, summaryMap);
+        saveLocalPersistence();
+        if (typeof CompendioNetAdapter !== 'undefined' && typeof CompendioNetAdapter.broadcastTokenDelta === 'function') {
+            CompendioNetAdapter.broadcastTokenDelta('upsert', tok);
+        }
+    }).catch(() => {});
+}
+
+async function openTokenStudyModal(tokenId) {
+    const tok = tabletopState?.tokens?.find(t => t && String(t.id) === String(tokenId));
+    if (!tok) return;
+    window._activeTokenStudyModalId = tok.id;
+    const backdrop = _ensureTokenStudyModalBackdrop();
+    await renderTokenStudyModal(tok.id);
+    if (backdrop) backdrop.classList.add('open');
+}
+
+async function renderTokenStudyModal(tokenId) {
+    const container = document.getElementById('token-study-modal-content');
+    const tok = tabletopState?.tokens?.find(t => t && String(t.id) === String(tokenId));
+    if (!container || !tok) return;
+
+    const p = typeof getActivePlayer === 'function' ? getActivePlayer() : null;
+    const isGm = _isVttEffectiveGm(p);
+    const summaryMap = isGm ? await _extractTokenStudySummaryMap(tok) : (tok.studyCache || {});
+    if (!isGm && tok.category && tok.itemKey && canSeeTokenExactStats(tok, 'full', p)) {
+        Object.assign(summaryMap, await _extractTokenStudySummaryMap(tok));
+    }
+
+    const safeTid = `'${String(tok.id).replace(/'/g, "\\'")}'`;
+
+    if (isGm) {
+        const nonGmPlayers = (playersData || []).filter(pl => pl.role !== 'gm');
+        const gList = Array.isArray(tok.studiedAspects?.global) ? tok.studiedAspects.global : [];
+
+        const aspectRowsHtml = TOKEN_STUDY_ASPECTS.map(asp => {
+            const gOn = gList.includes(asp.id);
+            const playerBtns = nonGmPlayers.map(pl => {
+                const pList = tok.studiedAspects?.players?.[pl.id] || [];
+                const pOn = gOn || gList.includes('full') || pList.includes(asp.id) || pList.includes('full');
+                const safePid = `'${String(pl.id).replace(/'/g, "\\'")}'`;
+                return `<button type="button" class="vis-pill ${pOn ? 'active-studied' : ''}" style="font-size:11px; padding:2px 7px;" onclick="grantTokenStudyAspects(${safeTid}, '${asp.id}', ${safePid}, ${!pList.includes(asp.id)})">${pOn ? '✓ ' : ''}${escapeHtmlText(pl.name)}</button>`;
+            }).join('');
+            const previewVal = asp.id === 'full' ? (summaryMap.fullNote || 'Libera a ficha completa e todas as abas.') : (summaryMap[asp.id] || '');
+            return `
+                <div style="background:#18191f; border:1px solid #3c3e4a; border-radius:6px; padding:8px 10px; margin-bottom:8px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                        <div>
+                            <strong style="color:#f2cf83; font-size:12.5px;">${asp.icon} ${asp.label}</strong>
+                            <div style="font-size:11px; color:#9da3b8;">${asp.desc}</div>
+                        </div>
+                        <button type="button" class="vis-pill ${gOn ? 'active-studied' : ''}" onclick="grantTokenStudyAspects(${safeTid}, '${asp.id}', 'global', ${!gOn})">
+                            ${gOn ? '🌐 Revelado p/ Todos' : '🔒 Revelar Global'}
+                        </button>
+                    </div>
+                    ${previewVal ? `<pre style="margin:6px 0; padding:6px 8px; background:#111218; border:1px solid #2b2d38; border-radius:4px; font-family:inherit; font-size:11.5px; color:#d7dbe8; white-space:pre-wrap;">${escapeHtmlText(previewVal)}</pre>` : ''}
+                    ${nonGmPlayers.length ? `<div style="display:flex; gap:5px; flex-wrap:wrap; align-items:center; margin-top:5px;"><span style="font-size:10.5px; color:#8d92a6;">Por jogador:</span>${playerBtns}</div>` : ''}
+                </div>
+            `;
+        }).join('');
+
+        const matchingReqs = (window.pendingStudyRequests || []).filter(r =>
+            (r.tokenId && r.tokenId === tok.id) || (tok.category && tok.itemKey && r.entityKey === `${tok.category}:${tok.itemKey}`)
+        );
+        const reqBanner = matchingReqs.length
+            ? `<div class="form-section" style="border-color:#d8b467; background:rgba(216,180,103,0.1); margin-bottom:10px;">
+                <strong style="color:#ffd54f; font-size:12px;">🖐️ Pedidos de Estudo pendentes para este alvo:</strong>
+                ${matchingReqs.map(r => _renderSinglePendingStudyRequestRow(r)).join('')}
+               </div>`
+            : '';
+
+        container.innerHTML = `
+            <div class="studio-header">
+                <h2>🎓 Conhecimento & Estudo do Token: ${escapeHtmlText(tok.name)}</h2>
+                <button class="btn-close-modal" type="button" onclick="closeTokenStudyModal()">✕</button>
+            </div>
+            <div style="padding:14px; max-height:76vh; overflow-y:auto;">
+                ${reqBanner}
+                ${aspectRowsHtml}
+                <div class="form-section" style="margin-top:10px;">
+                    <h3 class="form-section-title">📝 Notas Customizadas de Estudo deste Token (Opcional)</h3>
+                    <div class="form-group" style="margin-bottom:8px;">
+                        <label style="font-size:11.5px;">🎒 Itens visíveis ao estudar "Itens & Saque" deste token:</label>
+                        <textarea class="form-control" style="min-height:56px; font-size:12px;" placeholder="Ex: Carrega Chave Dourada da Cripta e 2 Poções de Sangue Varhen..." onchange="saveTokenStudyNotes(${safeTid}, 'items', this.value)">${escapeHtmlText(tok.studyNotes?.items || '')}</textarea>
+                    </div>
+                    <div class="form-group">
+                        <label style="font-size:11.5px;">📜 Pista / Observação extra (ao revelar Estudo Completo):</label>
+                        <textarea class="form-control" style="min-height:48px; font-size:12px;" placeholder="Ex: Tremor constante na mão esquerda sugere vulnerabilidade radiante..." onchange="saveTokenStudyNotes(${safeTid}, 'general', this.value)">${escapeHtmlText(tok.studyNotes?.general || '')}</textarea>
+                    </div>
+                </div>
+                <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
+                    <button type="button" class="btn-action-bar" onclick="grantTokenStudyAspects(${safeTid}, ['hp','ac','items','actions','stats','full'], 'global', false)">🔒 Ocultar Tudo Novamente</button>
+                    <button type="button" class="btn-save-primary" onclick="closeTokenStudyModal()">Concluir</button>
+                </div>
+            </div>
+        `;
+        return;
+    }
+
+    // Visão do Jogador: exibe o que já foi revelado + permite solicitar aspectos específicos
+    const unlockedCards = TOKEN_STUDY_ASPECTS.filter(a => a.id !== 'full').map(asp => {
+        const canSee = canSeeTokenExactStats(tok, asp.id, p);
+        const val = asp.id === 'hp'
+            ? `${tok.hpCurrent}${Number(tok.hpTemp) > 0 ? ` (+${tok.hpTemp} Temp)` : ''}/${tok.hpMax} PV (${describeQualitativeHealth(tok.hpCurrent, tok.hpMax, tok.type)})`
+            : (asp.id === 'ac' && !summaryMap.ac ? `CA ${tok.ac || '?'}` : (summaryMap[asp.id] || 'Liberado pelo Mestre (abra a Ficha se disponível).'));
+        return `
+            <div style="background:#18191f; border:1px solid ${canSee ? '#4c8c57' : '#323442'}; border-radius:6px; padding:8px 10px; margin-bottom:7px;">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <strong style="color:${canSee ? '#8df596' : '#9da3b8'}; font-size:12.5px;">${asp.icon} ${asp.label}</strong>
+                    <span class="list-item-folder-badge" style="color:${canSee ? '#8df596' : '#b88686'};">${canSee ? '📖 Revelado' : '🔒 Desconhecido'}</span>
+                </div>
+                ${canSee
+                    ? `<div style="font-size:12px; color:#e5e8f2; margin-top:5px; white-space:pre-wrap;">${escapeHtmlText(val)}</div>`
+                    : `<label style="display:flex; align-items:center; gap:6px; margin-top:6px; font-size:11.5px; color:#d8b467; cursor:pointer;">
+                        <input type="checkbox" class="tok-study-req-chk" value="${asp.id}" data-label="${escapeHtmlText(asp.label)}" ${asp.id === 'hp' || asp.id === 'ac' ? '' : ''}>
+                        Solicitar estudo de ${asp.label} (${asp.desc})
+                       </label>`}
+            </div>
+        `;
+    }).join('');
+
+    const hasLocked = TOKEN_STUDY_ASPECTS.some(a => a.id !== 'full' && !canSeeTokenExactStats(tok, a.id, p));
+
+    container.innerHTML = `
+        <div class="studio-header">
+            <h2>🔍 Estudar Token: ${escapeHtmlText(tok.name)}</h2>
+            <button class="btn-close-modal" type="button" onclick="closeTokenStudyModal()">✕</button>
+        </div>
+        <div style="padding:14px; max-height:76vh; overflow-y:auto;">
+            ${unlockedCards}
+            ${hasLocked ? `
+                <div class="form-section" style="margin-top:10px;">
+                    <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:#f2cf83; margin-bottom:8px; cursor:pointer;">
+                        <input type="checkbox" class="tok-study-req-chk" value="full" data-label="Estudo Completo">
+                        📖 Solicitar Estudo Completo (Ficha inteira)
+                    </label>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-bottom:8px;">
+                        <span style="font-size:11px; color:#a9aec2;">Rolar teste opcional:</span>
+                        <button type="button" class="btn-mini" onclick="rollTokenStudyCheck('Percepção', ${safeTid})">🎲 1d20 Percepção</button>
+                        <button type="button" class="btn-mini" onclick="rollTokenStudyCheck('Investigação', ${safeTid})">🎲 1d20 Investigação</button>
+                        <button type="button" class="btn-mini" onclick="rollTokenStudyCheck('Arcanismo', ${safeTid})">🎲 1d20 Arcanismo</button>
+                        <span id="tok-study-roll-preview" style="font-size:11.5px; color:#8df596; font-weight:700;"></span>
+                    </div>
+                    <input type="text" id="tok-study-req-note" class="form-control" style="font-size:12px;" placeholder="Observação opcional ao Mestre (ex: observo a bolsa na cintura e cicatrizes)...">
+                    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
+                        <button type="button" class="btn-action-bar" onclick="closeTokenStudyModal()">Fechar</button>
+                        <button type="button" class="btn-summon-card" onclick="submitSelectedTokenStudyRequest(${safeTid})">🔍 Enviar Pedido Específico ao Mestre</button>
+                    </div>
+                </div>
+            ` : `
+                <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+                    <button type="button" class="btn-save-primary" onclick="closeTokenStudyModal()">Fechar</button>
+                </div>
+            `}
+        </div>
+    `;
+}
+
+function rollTokenStudyCheck(skillName, tokenId) {
+    const ch = (typeof charactersData !== 'undefined' && Array.isArray(charactersData))
+        ? (charactersData.find(c => c && c.ownerId === activePlayerId) || null)
+        : null;
+    const wisMod = calcAbilityMod(ch?.stats?.wis || 10);
+    const intMod = calcAbilityMod(ch?.stats?.int || 10);
+    const mod = /percep/i.test(skillName) ? (wisMod + (Number(ch?.passivePerceptionBonus) || 0)) : intMod;
+    const expr = `1d20${mod >= 0 ? `+${mod}` : mod}`;
+    const label = `${skillName} (Estudar)`;
+    const res = typeof CompendioDice !== 'undefined'
+        ? CompendioDice.rollExpression(expr, label, { actorName: ch?.name || getActivePlayer()?.name || 'Jogador' })
+        : { total: Math.floor(Math.random() * 20) + 1 + mod };
+    const total = res?.total ?? 10;
+    const el = document.getElementById('tok-study-roll-preview');
+    if (el) {
+        el.dataset.rollSummary = `${skillName}: ${total}`;
+        el.textContent = `${skillName}: ${total}`;
+    }
+}
+
+function submitSelectedTokenStudyRequest(tokenId) {
+    const tok = tabletopState?.tokens?.find(t => t && String(t.id) === String(tokenId));
+    if (!tok) return;
+    const checked = Array.from(document.querySelectorAll('.tok-study-req-chk:checked'));
+    const aspects = checked.length ? checked.map(c => c.value) : ['hp', 'ac'];
+    const aspectLabels = checked.length
+        ? checked.map(c => c.dataset.label || c.value)
+        : ['Vida / PV', 'CA & Defesas'];
+    const note = document.getElementById('tok-study-req-note')?.value?.trim() || '';
+    const rollSummary = document.getElementById('tok-study-roll-preview')?.dataset?.rollSummary || '';
+    const entKey = (tok.category && tok.itemKey) ? `${tok.category}:${tok.itemKey}` : `token:${tok.id}`;
+
+    CompendioNetAdapter.sendStudyRequest(entKey, tok.name, {
+        tokenId: tok.id,
+        aspects,
+        aspectLabels,
+        rollSummary,
+        note
+    });
+    closeTokenStudyModal();
+}
+
+function _renderSinglePendingStudyRequestRow(req) {
+    const sReqId = `'${String(req.requestId).replace(/'/g, "\\'")}'`;
+    const badge = (req.aspectLabels && req.aspectLabels.length ? req.aspectLabels : req.aspects || ['full']).join(', ');
+    return `
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; background:#18191f; border:1px solid #484b5c; border-radius:5px; padding:7px 9px; margin-top:6px;">
+            <div style="font-size:12px;">
+                <strong style="color:#f2cf83;">${escapeHtmlText(req.playerName)}</strong> → <strong>${escapeHtmlText(req.entityTitle)}</strong>
+                <div style="font-size:11px; color:#8df596;">Pediu: ${escapeHtmlText(badge)}${req.rollSummary ? ` · 🎲 ${escapeHtmlText(req.rollSummary)}` : ''}</div>
+                ${req.note ? `<div style="font-size:11px; color:#c2c6d6;">"${escapeHtmlText(req.note)}"</div>` : ''}
+            </div>
+            <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                <button type="button" class="btn-summon-card" style="padding:3px 8px; font-size:11px;" onclick="resolvePendingStudyRequest(${sReqId}, 'player')">✓ Revelar p/ Jogador</button>
+                <button type="button" class="btn-action-bar" style="padding:3px 8px; font-size:11px;" onclick="resolvePendingStudyRequest(${sReqId}, 'global')">🌐 p/ Todos</button>
+                <button type="button" class="btn-mini danger" onclick="resolvePendingStudyRequest(${sReqId}, 'dismiss')">✕</button>
+            </div>
+        </div>
+    `;
+}
+
+function openPendingStudyRequestsModal() {
+    if (!_isVttEffectiveGm()) return;
+    const backdrop = _ensureTokenStudyModalBackdrop();
+    const container = document.getElementById('token-study-modal-content');
+    if (!container) return;
+    const list = window.pendingStudyRequests || [];
+    container.innerHTML = `
+        <div class="studio-header">
+            <h2>🖐️ Pedidos de Estudo dos Jogadores (${list.length})</h2>
+            <button class="btn-close-modal" type="button" onclick="closeTokenStudyModal()">✕</button>
+        </div>
+        <div style="padding:14px; max-height:74vh; overflow-y:auto;">
+            ${list.length
+                ? list.map(r => _renderSinglePendingStudyRequestRow(r)).join('')
+                : '<p style="color:#9da3b8; font-size:12.5px;">Nenhum pedido de estudo pendente no momento.</p>'}
+            <div style="display:flex; justify-content:flex-end; margin-top:12px;">
+                <button type="button" class="btn-save-primary" onclick="closeTokenStudyModal()">Fechar</button>
+            </div>
+        </div>
+    `;
+    if (backdrop) backdrop.classList.add('open');
+}
+
+async function resolvePendingStudyRequest(requestId, action = 'player') {
+    const req = (window.pendingStudyRequests || []).find(r => r.requestId === requestId);
+    window.pendingStudyRequests = (window.pendingStudyRequests || []).filter(r => r.requestId !== requestId);
+    if (!req || action === 'dismiss') {
+        if (document.getElementById('token-study-modal-backdrop')?.classList.contains('open')) {
+            if (window._activeTokenStudyModalId) await renderTokenStudyModal(window._activeTokenStudyModalId);
+            else openPendingStudyRequestsModal();
+        }
+        if (activeModule === 'tabletop') renderTabletopModule();
+        return;
+    }
+
+    const scopeTarget = action === 'global' ? 'global' : (req.playerId || 'global');
+    const matchedTok = req.tokenId
+        ? tabletopState?.tokens?.find(t => t && String(t.id) === String(req.tokenId))
+        : tabletopState?.tokens?.find(t => t && `${t.category}:${t.itemKey}` === req.entityKey);
+
+    if (matchedTok) {
+        await grantTokenStudyAspects(matchedTok.id, req.aspects, scopeTarget, true);
+    } else if (req.entityKey && req.entityKey.includes(':') && typeof getEntityKnowledgeRecord === 'function') {
+        const [cat, key] = req.entityKey.split(':');
+        const rec = getEntityKnowledgeRecord(cat, key, true);
+        if (req.aspects.includes('full')) {
+            if (scopeTarget === 'global') rec.globalLevel = 'studied';
+            else {
+                if (!rec.playerLevels) rec.playerLevels = {};
+                rec.playerLevels[scopeTarget] = 'studied';
+            }
+        } else {
+            if (scopeTarget === 'global') {
+                rec.globalAspects = Array.from(new Set([...(rec.globalAspects || []), ...req.aspects]));
+            } else {
+                if (!rec.playerAspects) rec.playerAspects = {};
+                rec.playerAspects[scopeTarget] = Array.from(new Set([...(rec.playerAspects[scopeTarget] || []), ...req.aspects]));
+            }
+        }
+        saveLocalPersistence();
+        if (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastKnowledge) {
+            CompendioNetAdapter.broadcastKnowledge();
+        }
+    }
+
+    showToast(`📖 Estudo liberado para ${scopeTarget === 'global' ? 'todos os jogadores' : req.playerName}!`);
+    if (document.getElementById('token-study-modal-backdrop')?.classList.contains('open')) {
+        if (window._activeTokenStudyModalId) await renderTokenStudyModal(window._activeTokenStudyModalId);
+        else openPendingStudyRequestsModal();
+    }
+    if (activeModule === 'tabletop') renderTabletopModule();
 }
