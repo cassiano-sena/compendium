@@ -120,23 +120,46 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         else if (status === 401 || data.authRequired) showRoomGateModal('auth_required', data.error || 'Digite a senha da sala.');
     };
 
-    CompendioNetAdapter.postSessionPayload = async function(extraBody) {
+    // Executa fetch com AbortController para que uma requisição pendurada nunca trave a fila _writeQueue do Host
+    CompendioNetAdapter._fetchWithTimeout = async function(url, options = {}, timeoutMs = 15000) {
+        const opts = Object.assign({}, options || {});
+        if (!timeoutMs || timeoutMs <= 0 || typeof AbortController === 'undefined' || opts.signal) {
+            return await fetch(url, opts);
+        }
+        const ctrl = new AbortController();
+        opts.signal = ctrl.signal;
+        const timer = setTimeout(() => {
+            try { ctrl.abort(); } catch (e) {}
+        }, timeoutMs);
+        try {
+            return await fetch(url, opts);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+
+    CompendioNetAdapter.postSessionPayload = async function(extraBody, opts = {}) {
         if (!serverWritable) return null;
         const deltaType = extraBody?.delta?.type;
         const isEphemeral = Boolean(
             deltaType && ['CURSOR_MOVE', 'RULER_UPDATE', 'RULER_CLEAR', 'CLIENT_EPHEMERAL_CLEAR', 'PRESENCE_UPDATE', 'STUDY_REQUEST'].includes(deltaType)
         );
+        const timeoutMs = Number(opts?.timeoutMs) || (isEphemeral ? 8000 : (extraBody?.compendioData ? 25000 : 15000));
         const execPost = async () => {
             try {
                 const meta = this._getClientMeta();
-                const res = await fetch('/api/session', {
+                const res = await this._fetchWithTimeout('/api/session', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(Object.assign(meta, extraBody))
-                });
+                }, timeoutMs);
                 const data = await res.json().catch(() => null);
                 if (!res.ok) {
-                    this._handleServerRejection(res.status, data, { isEphemeral });
+                    if (res.status === 413 && !isEphemeral && typeof showToast === 'function') {
+                        showToast('⚠️ ' + (data?.error || 'Dados muito grandes para sincronizar de uma vez.'));
+                    } else {
+                        this._handleServerRejection(res.status, data, { isEphemeral });
+                    }
                     if (extraBody && extraBody.returnErrorObject) {
                         return Object.assign({ ok: false, status: res.status }, data || {});
                     }
@@ -146,6 +169,9 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                 if (data && typeof data.revision === 'number') this._lastServerRevision = Math.max(this._lastServerRevision || 0, data.revision);
                 return data;
             } catch (e) {
+                if (!isEphemeral && e && e.name === 'AbortError' && typeof showToast === 'function') {
+                    showToast('⏱️ Tempo limite de sincronização atingido. A fila foi destravada automaticamente.');
+                }
                 return null;
             }
         };
@@ -549,12 +575,16 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         if (!forceReconnect && this.sse && this.sse.readyState !== 2 && tabletopState.networkMode === 'lan-sse') {
             return;
         }
+        // Sequência monotônica impede que reconexões concorrentes (forceReconnect/visibilitychange) abram dois EventSource
+        const connectSeq = (this._connectSeq = (this._connectSeq || 0) + 1);
         this._connectingRealtime = true;
         try {
             const devId = typeof getOrCreateDeviceId === 'function' ? getOrCreateDeviceId() : (window.localDeviceId || window.localClientId);
-            const stRes = await fetch(`/api/status?deviceId=${encodeURIComponent(devId)}`, { cache: 'no-store' });
+            const stRes = await this._fetchWithTimeout(`/api/status?deviceId=${encodeURIComponent(devId)}`, { cache: 'no-store' }, 8000);
+            if (this._connectSeq !== connectSeq) return;
             if (!stRes.ok) return;
             const stData = await stRes.json();
+            if (this._connectSeq !== connectSeq) return;
             if (!stData || !stData.multiplayerReady) return;
 
             if (typeof stData.isHostClient === 'boolean') window.isHostClient = stData.isHostClient;
@@ -795,9 +825,12 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                     } catch (e) {}
                 });
             } else {
-                // Fallback de Polling para server.ps1
+                // Fallback de Polling para server.ps1 (trava _pollInFlight evita requisições sobrepostas se o servidor demorar >2.5s)
                 if (this.pollTimer) clearInterval(this.pollTimer);
+                this._pollInFlight = false;
                 this.pollTimer = setInterval(async () => {
+                    if (this._pollInFlight) return;
+                    this._pollInFlight = true;
                     try {
                         const m = this._getClientMeta();
                         const qs = new URLSearchParams({
@@ -810,7 +843,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                             avatarEmoji: m.senderAvatar,
                             passcode: m.passcode
                         });
-                        const r = await fetch(`/api/session?${qs.toString()}`, { cache: 'no-store' });
+                        const r = await this._fetchWithTimeout(`/api/session?${qs.toString()}`, { cache: 'no-store' }, 10000);
                         const d = await r.json().catch(() => null);
                         if (!r.ok) {
                             this._handleServerRejection(r.status, d);
@@ -831,15 +864,26 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                                     this.applyServerSessionSnapshot(d.session);
                                 }
                                 this.syncServerSession();
-                            } else if (d.session.updatedAt > this.lastServerUpdatedAt) {
+                            } else if (
+                                d.session.updatedAt > this.lastServerUpdatedAt &&
+                                !(typeof d.session.revision === 'number' && this._lastServerRevision && d.session.revision < this._lastServerRevision)
+                            ) {
                                 this.lastServerUpdatedAt = d.session.updatedAt;
                                 this.applyServerSessionSnapshot(d.session);
                             }
                         }
-                    } catch (e) {}
+                    } catch (e) {
+                    } finally {
+                        this._pollInFlight = false;
+                    }
                 }, 2500);
             }
-        } catch (e) {}
+        } catch (e) {
+        } finally {
+            if (this._connectSeq === connectSeq) {
+                this._connectingRealtime = false;
+            }
+        }
     };
 
     CompendioNetAdapter.sendPresenceUpdate = async function() {
@@ -854,7 +898,7 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                         playerId: m.senderId || '',
                         passcode: m.passcode || ''
                     });
-                    const r = await fetch(`/api/session?${qs.toString()}`, { cache: 'no-store' });
+                    const r = await this._fetchWithTimeout(`/api/session?${qs.toString()}`, { cache: 'no-store' }, 10000);
                     if (r.ok) {
                         const d = await r.json().catch(() => null);
                         if (d && d.session) {
@@ -1354,18 +1398,22 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
         return this.syncServerSession();
     };
 
-    CompendioNetAdapter.syncServerSession = async function() {
+    CompendioNetAdapter.syncServerSession = async function(syncOpts = {}) {
+        const forceCatalog = Boolean(syncOpts && syncOpts.forceCatalog);
+        if (forceCatalog) this._syncForceCatalogPending = true;
         if (this._syncInFlight) {
             this._syncQueuedAgain = true;
             return this._activeSyncPromise || null;
         }
         const runSyncOnce = async () => {
+            const needForceCatalog = Boolean(this._syncForceCatalogPending);
+            this._syncForceCatalogPending = false;
             const activeP = typeof getActivePlayer === 'function' ? getActivePlayer() : null;
             if (window.isHostClient !== true) {
                 if (!window.hasReceivedHostSessionSnapshot) return;
                 if (!activeP || activeP.isUnauthenticated || !activeP.id || activeP.role === 'gm') return;
                 const ownChars = Array.isArray(charactersData) ? charactersData.filter(c => c && c.ownerId === activeP.id) : [];
-                await this.postSessionPayload({ characters: ownChars });
+                await this.postSessionPayload({ characters: ownChars }, { timeoutMs: 15000 });
                 return;
             }
             const senderIsGm = (window.isHostClient === true) && activeP && activeP.role === 'gm';
@@ -1379,9 +1427,18 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                 rules: window.activeRulesConfig,
                 activeMods: window.installedMods
             };
+            let sentCompJson = null;
             if (senderIsGm) {
                 payload.knowledge = entityKnowledge;
-                if (typeof compendioData !== 'undefined') payload.compendioData = compendioData;
+                if (typeof compendioData !== 'undefined') {
+                    // Envia o catálogo completo apenas na primeira sincronização, quando houver alteração real ou quando forceCatalog=true
+                    let curCompJson = '';
+                    try { curCompJson = JSON.stringify(compendioData); } catch (e) {}
+                    if (needForceCatalog || !this._hasSyncedCatalogOnce || !curCompJson || curCompJson !== this._lastSentCatalogJson) {
+                        payload.compendioData = compendioData;
+                        sentCompJson = curCompJson;
+                    }
+                }
                 if (typeof questsData !== 'undefined') payload.quests = questsData;
                 if (typeof hitDiceData !== 'undefined') payload.hitDice = hitDiceData;
                 if (typeof CompendioWildMagic !== 'undefined' && CompendioWildMagic.isAuthorized()) {
@@ -1389,7 +1446,11 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
                     this._lastWildMagicJson = JSON.stringify(payload.wildMagic);
                 }
             }
-            await this.postSessionPayload(payload);
+            const resData = await this.postSessionPayload(payload, { timeoutMs: 25000 });
+            if (resData && resData.ok && sentCompJson !== null) {
+                this._hasSyncedCatalogOnce = true;
+                this._lastSentCatalogJson = sentCompJson;
+            }
         };
 
         this._syncInFlight = true;

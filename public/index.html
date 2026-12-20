@@ -827,7 +827,7 @@
                         hitDice: hitDiceData
                     });
                 }
-                this.syncServerSession();
+                this.syncServerSession({ forceCatalog: true });
             },
             broadcastQuests() {
                 if (this.channel) {
@@ -1228,10 +1228,18 @@
         async function checkServerStatus() {
             const dot = document.getElementById('status-dot');
             const text = document.getElementById('status-text');
+            let statusTimer = null;
             try {
                 const devId = (typeof getOrCreateDeviceId === 'function') ? getOrCreateDeviceId() : '';
                 const statusUrl = devId ? `/api/status?deviceId=${encodeURIComponent(devId)}` : '/api/status';
-                const res = await fetch(statusUrl, { cache: 'no-store' });
+                const fetchOpts = { cache: 'no-store' };
+                if (typeof AbortController !== 'undefined') {
+                    const ctrl = new AbortController();
+                    fetchOpts.signal = ctrl.signal;
+                    statusTimer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 6000);
+                }
+                const res = await fetch(statusUrl, fetchOpts);
+                if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
                 if (res.ok) {
                     const data = await res.json();
                     if (data && data.writable) {
@@ -1265,7 +1273,10 @@
                         return;
                     }
                 }
-            } catch (e) {}
+            } catch (e) {
+            } finally {
+                if (statusTimer) { clearTimeout(statusTimer); statusTimer = null; }
+            }
             serverWritable = false;
             dot.className = 'status-dot local';
             text.textContent = 'Modo Navegador (Cache)';
@@ -6646,8 +6657,9 @@
             saveLocalPersistence(Boolean(window._compendioReplacedAll));
             if (!serverWritable || window.isHostClient === false) return false;
 
+            let saveTimer = null;
             try {
-                const res = await fetch('/api/save', {
+                const fetchOpts = {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -6656,12 +6668,24 @@
                         compendioData,
                         knowledge: entityKnowledge
                     })
-                });
-                const data = await res.json();
-                return Boolean(data && data.ok);
+                };
+                if (typeof AbortController !== 'undefined') {
+                    const ctrl = new AbortController();
+                    fetchOpts.signal = ctrl.signal;
+                    saveTimer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 45000);
+                }
+                const res = await fetch('/api/save', fetchOpts);
+                const data = await res.json().catch(() => null);
+                if (res.status === 413 && typeof showToast === 'function') {
+                    showToast('⚠️ ' + (data?.error || 'Arquivos excedem o limite de 50 MB do servidor.'));
+                    return false;
+                }
+                return Boolean(res.ok && data && data.ok);
             } catch (e) {
                 console.warn('Falha ao gravar no servidor local:', e);
                 return false;
+            } finally {
+                if (saveTimer) clearTimeout(saveTimer);
             }
         }
 

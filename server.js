@@ -228,11 +228,20 @@ function loadPersistedSession() {
     }
 }
 
+// Persiste session-state.json de forma assíncrona e coalescida (evita bloquear o event loop do Host e evita corrida no .tmp)
 let persistSessionTimer = null;
-function schedulePersistSession() {
-    if (persistSessionTimer) clearTimeout(persistSessionTimer);
-    persistSessionTimer = setTimeout(() => {
-        try {
+let persistSessionInFlight = false;
+let persistSessionQueuedAgain = false;
+
+async function flushPersistSessionAsync() {
+    if (persistSessionInFlight) {
+        persistSessionQueuedAgain = true;
+        return;
+    }
+    persistSessionInFlight = true;
+    try {
+        do {
+            persistSessionQueuedAgain = false;
             const toSave = {
                 sessionId: sessionState.sessionId,
                 hostInitialized: Boolean(sessionState.hostInitialized),
@@ -253,16 +262,31 @@ function schedulePersistSession() {
                 wildMagic: sessionState.wildMagic,
                 updatedAt: sessionState.updatedAt
             };
-            const jsonText = JSON.stringify(toSave, null, 2);
-            const tmpPath = SESSION_STATE_FILE + '.tmp';
+            const jsonText = JSON.stringify(toSave);
+            const tmpPath = `${SESSION_STATE_FILE}.tmp.${process.pid}`;
             try {
-                fs.writeFileSync(tmpPath, jsonText, 'utf8');
-                fs.renameSync(tmpPath, SESSION_STATE_FILE);
+                await fs.promises.writeFile(tmpPath, jsonText, 'utf8');
+                await fs.promises.rename(tmpPath, SESSION_STATE_FILE);
             } catch (_renErr) {
-                fs.writeFileSync(SESSION_STATE_FILE, jsonText, 'utf8');
+                try { await fs.promises.unlink(tmpPath); } catch (_u) {}
+                await fs.promises.writeFile(SESSION_STATE_FILE, jsonText, 'utf8');
             }
-        } catch (e) {}
+        } while (persistSessionQueuedAgain);
+    } catch (e) {
+    } finally {
+        persistSessionInFlight = false;
+    }
+}
+
+function schedulePersistSession() {
+    if (persistSessionTimer) clearTimeout(persistSessionTimer);
+    persistSessionTimer = setTimeout(() => {
+        persistSessionTimer = null;
+        flushPersistSessionAsync();
     }, 350);
+    if (persistSessionTimer && typeof persistSessionTimer.unref === 'function') {
+        persistSessionTimer.unref();
+    }
 }
 
 loadPersistedSession();
@@ -543,10 +567,17 @@ function canPlayerLootTokenServer(tok, senderId, targetCharId = '') {
     return { ok: true };
 }
 
-function sanitizeSessionForClient(isHost = false, requesterPlayerId = '') {
+function sanitizeSessionForClient(isHost = false, requesterPlayerId = '', opts = null) {
     const compData = isHost
         ? sessionState.compendioData
-        : sanitizeCompendioForRemotePlayers(sessionState.compendioData, sessionState.knowledge);
+        : (opts && opts.precomputedRemoteCompData !== undefined
+            ? opts.precomputedRemoteCompData
+            : sanitizeCompendioForRemotePlayers(sessionState.compendioData, sessionState.knowledge));
+    const remoteCombatCards = isHost
+        ? sessionState.combatCards
+        : (opts && opts.precomputedRemoteCombatCards !== undefined
+            ? opts.precomputedRemoteCombatCards
+            : sanitizeCombatCardsForRemote(sessionState.combatCards, sessionState.tabletop));
     return {
         sessionId: sessionState.sessionId,
         hostInitialized: Boolean(sessionState.hostInitialized),
@@ -568,7 +599,7 @@ function sanitizeSessionForClient(isHost = false, requesterPlayerId = '') {
         compendioData: compData,
         quests: sessionState.quests,
         hitDice: sessionState.hitDice,
-        combatCards: isHost ? sessionState.combatCards : sanitizeCombatCardsForRemote(sessionState.combatCards, sessionState.tabletop),
+        combatCards: remoteCombatCards,
         combatTurn: sessionState.combatTurn,
         diceLog: sessionState.diceLog,
         rules: sessionState.rules,
@@ -1082,14 +1113,37 @@ function verifyRoomPasscode(req, providedPasscode = '') {
     return String(providedPasscode || '') === String(rc.passcode);
 }
 
+// Protege o servidor contra clientes SSE semi-abertos (half-open TCP) e acúmulo excessivo de backpressure
+const SSE_MAX_BACKPRESSURE_BYTES = 8 * 1024 * 1024;
+
+function safeWriteSse(res, payload) {
+    if (!res || res.writableEnded || res.destroyed || (res.socket && res.socket.destroyed)) {
+        return false;
+    }
+    if ((res.writableLength || 0) > SSE_MAX_BACKPRESSURE_BYTES) {
+        try { res.end(); } catch (e) {}
+        return false;
+    }
+    try {
+        res.write(payload);
+        return true;
+    } catch (err) {
+        return false;
+    }
+}
+
+function pruneDeadSseClient(cid) {
+    sseClients.delete(cid);
+    ephemeralCursors.delete(cid);
+    ephemeralRulers.delete(cid);
+}
+
 function broadcastSseEvent(eventType, dataObj, excludeSenderClientId = null) {
     const payload = `event: ${eventType}\ndata: ${JSON.stringify(dataObj)}\n\n`;
     for (const [cid, client] of sseClients.entries()) {
         if (excludeSenderClientId && cid === excludeSenderClientId) continue;
-        try {
-            client.res.write(payload);
-        } catch (err) {
-            sseClients.delete(cid);
+        if (!safeWriteSse(client.res, payload)) {
+            pruneDeadSseClient(cid);
         }
     }
 }
@@ -1134,56 +1188,76 @@ function broadcastDeltaEvent(delta, senderId, excludeSenderClientId = null) {
                 });
             }
         }
-        try {
-            const payload = `event: delta\ndata: ${JSON.stringify({
-                senderId,
-                senderClientId: excludeSenderClientId,
-                delta: outDelta,
-                revision: Number(sessionState.revision) || 1,
-                updatedAt: sessionState.updatedAt
-            })}\n\n`;
-            client.res.write(payload);
-        } catch (err) {
-            sseClients.delete(cid);
+        const payload = `event: delta\ndata: ${JSON.stringify({
+            senderId,
+            senderClientId: excludeSenderClientId,
+            delta: outDelta,
+            revision: Number(sessionState.revision) || 1,
+            updatedAt: sessionState.updatedAt
+        })}\n\n`;
+        if (!safeWriteSse(client.res, payload)) {
+            pruneDeadSseClient(cid);
         }
     }
 }
 
+// Pré-calcula sanitização compartilhada e faz cache do JSON por (isHost, clientPid) para não travar o Host com múltiplos jogadores
 function broadcastSessionSync(excludeSenderClientId = null, senderId = 'server', opts = {}) {
     const hostOnly = Boolean(opts && opts.hostOnly);
+    let hasRemoteTarget = false;
+    if (!hostOnly) {
+        for (const [cid, client] of sseClients.entries()) {
+            if (excludeSenderClientId && cid === excludeSenderClientId) continue;
+            if (!client.isHost) { hasRemoteTarget = true; break; }
+        }
+    }
+    const sharedRemoteOpts = hasRemoteTarget ? {
+        precomputedRemoteCompData: sanitizeCompendioForRemotePlayers(sessionState.compendioData, sessionState.knowledge),
+        precomputedRemoteCombatCards: sanitizeCombatCardsForRemote(sessionState.combatCards, sessionState.tabletop)
+    } : null;
+    const payloadCache = new Map();
+
     for (const [cid, client] of sseClients.entries()) {
         if (excludeSenderClientId && cid === excludeSenderClientId) continue;
         if (hostOnly && !client.isHost) continue;
-        try {
-            const clientPid = client.isHost
-                ? 'gm-master'
-                : resolveRequesterPlayerId(null, null, false, client.playerId || '', client.deviceId || '', cid);
-            const payload = `event: sync\ndata: ${JSON.stringify({
+        const isClientHost = Boolean(client.isHost);
+        const clientPid = isClientHost
+            ? 'gm-master'
+            : resolveRequesterPlayerId(null, null, false, client.playerId || '', client.deviceId || '', cid);
+        const cacheKey = isClientHost ? 'host' : `remote:${clientPid}`;
+        let payload = payloadCache.get(cacheKey);
+        if (payload === undefined) {
+            payload = `event: sync\ndata: ${JSON.stringify({
                 senderId,
                 senderClientId: excludeSenderClientId || null,
-                session: sanitizeSessionForClient(Boolean(client.isHost), clientPid),
+                session: sanitizeSessionForClient(isClientHost, clientPid, isClientHost ? null : sharedRemoteOpts),
                 revision: Number(sessionState.revision) || 1,
                 updatedAt: sessionState.updatedAt
             })}\n\n`;
-            client.res.write(payload);
-        } catch (err) {
-            sseClients.delete(cid);
+            payloadCache.set(cacheKey, payload);
+        }
+        if (!safeWriteSse(client.res, payload)) {
+            pruneDeadSseClient(cid);
         }
     }
 }
 
 const sseKeepaliveTimer = setInterval(() => {
-    if (sseClients.size === 0) return;
+    sweepWaitingRoomTimeouts();
     let pruned = false;
     for (const [cid, client] of sseClients.entries()) {
-        try {
-            client.res.write(': keepalive\n\n');
-        } catch (err) {
-            sseClients.delete(cid);
-            ephemeralCursors.delete(cid);
-            ephemeralRulers.delete(cid);
+        if (!safeWriteSse(client.res, ': keepalive\n\n')) {
+            pruneDeadSseClient(cid);
             pruned = true;
         }
+    }
+    for (const [did, set] of waitingSseClients.entries()) {
+        for (const item of Array.from(set)) {
+            if (!safeWriteSse(item.res, ': keepalive\n\n')) {
+                set.delete(item);
+            }
+        }
+        if (set.size === 0) waitingSseClients.delete(did);
     }
     if (pruned) {
         broadcastSseEvent('presence', {
@@ -1201,29 +1275,8 @@ function closeClientWithEvent(client, eventType, dataObj) {
         client.res.write(`event: ${eventType}\ndata: ${JSON.stringify(dataObj)}\n\n`);
         client.res.end();
     } catch (e) {}
-    sseClients.delete(client.clientId);
+    pruneDeadSseClient(client.clientId);
 }
-
-setInterval(() => {
-    sweepWaitingRoomTimeouts();
-    for (const [cid, client] of sseClients.entries()) {
-        try {
-            client.res.write(': heartbeat\n\n');
-        } catch (e) {
-            sseClients.delete(cid);
-        }
-    }
-    for (const [did, set] of waitingSseClients.entries()) {
-        for (const item of Array.from(set)) {
-            try {
-                item.res.write(': heartbeat\n\n');
-            } catch (e) {
-                set.delete(item);
-            }
-        }
-        if (set.size === 0) waitingSseClients.delete(did);
-    }
-}, 20000).unref();
 
 setInterval(() => {
     sweepWaitingRoomTimeouts();
@@ -1476,18 +1529,51 @@ function applyScannedVisibility(catKey, nodeObj, knowledge, visLevel) {
     }
 }
 
+// Ajusta timeout HTTP de forma segura (compatível também com harnesses de teste que usam mocks de req/res)
+function setHttpTimeoutsSafe(req, res, ms) {
+    if (req && typeof req.setTimeout === 'function') req.setTimeout(ms);
+    if (res && typeof res.setTimeout === 'function') res.setTimeout(ms);
+}
+
+// Responde HTTP 413 limpo antes de drenar/fechar o socket, evitando corte abrupto sem feedback ao Host
+function rejectPayloadTooLarge(req, res, maxBytes) {
+    if (!res.headersSent) {
+        const mb = (maxBytes / (1024 * 1024)).toFixed(maxBytes >= 1024 * 1024 ? 0 : 2);
+        res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Connection': 'close'
+        });
+        res.end(JSON.stringify({
+            ok: false,
+            payloadTooLarge: true,
+            maxBytes,
+            error: `Payload excedeu o limite permitido (${mb} MB).`
+        }));
+    }
+    try { if (typeof req.resume === 'function') req.resume(); } catch (e) {}
+    if (typeof res.once === 'function') {
+        res.once('finish', () => {
+            try { if (typeof req.destroy === 'function') req.destroy(); } catch (e) {}
+        });
+    }
+}
+
 function readJsonBody(req, res, maxBytes = 256 * 1024, handler) {
     let body = '';
+    let receivedBytes = 0;
     let aborted = false;
     req.on('data', chunk => {
         if (aborted) return;
-        body += chunk;
-        if (body.length > maxBytes) {
+        receivedBytes += Buffer.byteLength(chunk);
+        if (receivedBytes > maxBytes) {
             aborted = true;
-            req.destroy();
-            sendJson(res, 413, { ok: false, error: 'Payload excedeu o limite permitido.' });
+            rejectPayloadTooLarge(req, res, maxBytes);
+            return;
         }
+        body += chunk;
     });
+    req.on('aborted', () => { aborted = true; });
+    req.on('error', () => { aborted = true; });
     req.on('end', () => {
         if (aborted) return;
         try {
@@ -1649,6 +1735,10 @@ const server = http.createServer((req, res) => {
         if (!devId) {
             res.writeHead(400);
             return res.end('deviceId obrigatorio');
+        }
+        setHttpTimeoutsSafe(req, res, 0);
+        if (req.socket && typeof req.socket.setKeepAlive === 'function') {
+            req.socket.setKeepAlive(true, 15000);
         }
         res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1899,14 +1989,8 @@ const server = http.createServer((req, res) => {
 
     // API: Verificar Senha da Sala antes de conectar SSE
     if (req.method === 'POST' && pathname === '/api/room/verify-passcode') {
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 64 * 1024) req.destroy();
-        });
-        req.on('end', () => {
+        readJsonBody(req, res, 64 * 1024, (incoming) => {
             try {
-                const incoming = JSON.parse(body || '{}');
                 const deviceId = incoming.deviceId || '';
                 const banned = isClientBanned(req, deviceId);
                 if (banned) {
@@ -1936,14 +2020,8 @@ const server = http.createServer((req, res) => {
         if (!isHost) {
             return sendJson(res, 403, { ok: false, error: 'Apenas o Mestre no computador Host pode gerenciar a sala online.' });
         }
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 256 * 1024) req.destroy();
-        });
-        req.on('end', () => {
+        readJsonBody(req, res, 256 * 1024, (incoming) => {
             try {
-                const incoming = JSON.parse(body || '{}');
                 const action = incoming.action;
                 const rc = sessionState.roomConfig;
 
@@ -2170,6 +2248,10 @@ const server = http.createServer((req, res) => {
             }
         }
 
+        setHttpTimeoutsSafe(req, res, 0);
+        if (req.socket && typeof req.socket.setKeepAlive === 'function') {
+            req.socket.setKeepAlive(true, 15000);
+        }
         res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -2255,14 +2337,8 @@ const server = http.createServer((req, res) => {
         if (!isHost) {
             return sendJson(res, 403, { ok: false, error: 'Apenas o Host pode importar pastas do servidor.' });
         }
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 256 * 1024) req.destroy();
-        });
-        req.on('end', () => {
+        readJsonBody(req, res, 256 * 1024, (incoming) => {
             try {
-                const incoming = JSON.parse(body || '{}');
                 const mode = incoming.mode === 'replace' ? 'replace' : 'merge';
                 const targetCats = Array.isArray(incoming.categories) && incoming.categories.length > 0
                     ? incoming.categories
@@ -2428,14 +2504,9 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'POST' && pathname === '/api/session') {
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 15 * 1024 * 1024) req.destroy();
-        });
-        req.on('end', () => {
+        setHttpTimeoutsSafe(req, res, 90000);
+        readJsonBody(req, res, 15 * 1024 * 1024, (incoming) => {
             try {
-                const incoming = JSON.parse(body);
                 const senderClientId = incoming.clientId || null;
                 const deviceId = incoming.deviceId || senderClientId || '';
                 const senderId = incoming.senderId || (isHost ? 'gm-master' : '');
@@ -3023,14 +3094,9 @@ const server = http.createServer((req, res) => {
 
     // API: Armazenar e servir PDFs privados por personagem/sub-ficha com controle de permissão por jogador/Mestre
     if (pathname === '/api/character-sheets/file' && req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 20 * 1024 * 1024) req.destroy();
-        });
-        req.on('end', () => {
+        setHttpTimeoutsSafe(req, res, 90000);
+        readJsonBody(req, res, 20 * 1024 * 1024, (incoming) => {
             try {
-                const incoming = JSON.parse(body || '{}');
                 const deviceId = String(incoming.deviceId || reqDeviceId || '');
                 const senderId = String(incoming.senderId || (isHost ? 'gm-master' : ''));
                 const passcode = incoming.passcode || req.headers['x-room-passcode'] || '';
@@ -3165,17 +3231,9 @@ const server = http.createServer((req, res) => {
         if (!isHost) {
             return sendJson(res, 403, { ok: false, error: 'Apenas o computador Host pode gravar arquivos permanentes no disco.' });
         }
-        let body = '';
-        req.on('data', chunk => {
-            body += chunk;
-            if (body.length > 50 * 1024 * 1024) {
-                req.destroy();
-            }
-        });
-        req.on('end', () => {
+        setHttpTimeoutsSafe(req, res, 90000);
+        readJsonBody(req, res, 50 * 1024 * 1024, (payload) => {
             try {
-                const payload = JSON.parse(body);
-
                 // 0. Remover arquivos excluídos pelo usuário (se informados em deletePaths)
                 if (Array.isArray(payload.deletePaths)) {
                     for (const delRel of payload.deletePaths) {
@@ -3408,6 +3466,11 @@ function executeServerCliCommand(rawLine) {
     }
     return `Comando desconhecido: "${cmd}". Digite "help" para ver os comandos.`;
 }
+
+// Timeouts explícitos para endpoints REST (rotas SSE desabilitam timeout por conexão via setHttpTimeoutsSafe(req, res, 0))
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 70000;
+server.requestTimeout = 30000;
 
 server.listen(PORT, '0.0.0.0', () => {
     const url = `http://localhost:${PORT}`;

@@ -212,7 +212,7 @@
                 const meta = (typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter._getClientMeta)
                     ? CompendioNetAdapter._getClientMeta()
                     : {};
-                const resp = await fetch('/api/character-sheets/file', {
+                const fetchOpts = {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -226,8 +226,24 @@
                         senderRole: meta.senderRole || '',
                         passcode: meta.passcode || ''
                     })
-                }).catch(() => null);
-                if (resp && resp.ok) {
+                };
+                let resp = null;
+                if (typeof CompendioNetAdapter !== 'undefined' && typeof CompendioNetAdapter._fetchWithTimeout === 'function') {
+                    resp = await CompendioNetAdapter._fetchWithTimeout('/api/character-sheets/file', fetchOpts, 30000).catch(() => null);
+                } else if (typeof AbortController !== 'undefined') {
+                    const ctrl = new AbortController();
+                    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 30000);
+                    try {
+                        resp = await fetch('/api/character-sheets/file', Object.assign({ signal: ctrl.signal }, fetchOpts)).catch(() => null);
+                    } finally {
+                        clearTimeout(timer);
+                    }
+                } else {
+                    resp = await fetch('/api/character-sheets/file', fetchOpts).catch(() => null);
+                }
+                if (resp && resp.status === 413) {
+                    _toast('⚠️ PDF excedeu o limite de 20 MB no servidor; mantido apenas localmente.');
+                } else if (resp && resp.ok) {
                     const json = await resp.json().catch(() => null);
                     if (json && json.ok && json.storageFileId) {
                         sheetObj.storageFileId = json.storageFileId;
