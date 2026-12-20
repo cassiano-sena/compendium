@@ -171,10 +171,13 @@
 
     function getPdfViewerUrl(charObj, sheetObj) {
         if (!sheetObj) return '';
+        // Prioriza blob URL já em memória para exibição instantânea sem corrida de rede/sync
+        const cachedBlobUrl = getCachedObjectUrl(sheetObj);
+        if (cachedBlobUrl) return cachedBlobUrl;
         if (sheetObj.storageFileId && typeof location !== 'undefined' && /^https?:/i.test(location.protocol || '')) {
             return buildServerPdfUrl(charObj, sheetObj);
         }
-        return getCachedObjectUrl(sheetObj) || sheetObj.pdfDataUrl || '';
+        return '';
     }
 
     async function hydratePdfPreviewIfNeeded(charId, sheetId) {
@@ -1052,10 +1055,13 @@
             `;
         }
 
+        const serverFallbackUrl = (sheet.storageFileId && typeof location !== 'undefined' && /^https?:/i.test(location.protocol || ''))
+            ? buildServerPdfUrl(c, sheet)
+            : '';
         return `
             ${toolbar}
             <div class="pdf-viewer-frame-wrap">
-                <iframe id="pdf-viewer-frame-${_esc(sheet.id)}" class="pdf-viewer-frame" style="height:${frameHeight};" src="${_esc(viewerUrl)}" title="${_esc(sheet.title)}"></iframe>
+                <iframe id="pdf-viewer-frame-${_esc(sheet.id)}" class="pdf-viewer-frame" style="height:${frameHeight};" src="${_esc(viewerUrl)}" title="${_esc(sheet.title)}" ${serverFallbackUrl && viewerUrl !== serverFallbackUrl ? `onerror="this.src='${_esc(serverFallbackUrl)}'"` : ''}></iframe>
             </div>
             ${extractedText ? `
                 <details style="margin-top:8px; background:#14151c; border:1px solid #353746; border-radius:6px; padding:6px 10px;">

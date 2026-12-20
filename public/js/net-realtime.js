@@ -1242,8 +1242,15 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
 
     CompendioNetAdapter.sendCursorMove = function(x, y, visible = true) {
         const now = Date.now();
-        if (visible && now - (this._cursorLastSentAt || 0) < 55) return;
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        if (visible) {
+            if (now - (this._cursorLastSentAt || 0) < 95) return;
+            if (this._cursorLastX !== undefined && Math.abs(rx - this._cursorLastX) < 4 && Math.abs(ry - this._cursorLastY) < 4) return;
+        }
         this._cursorLastSentAt = now;
+        this._cursorLastX = rx;
+        this._cursorLastY = ry;
         const p = typeof getActivePlayer === 'function' ? getActivePlayer() : null;
         if (!p || p.isUnauthenticated || !p.id) return;
         const pName = typeof getPlayerDisplayName === 'function' ? getPlayerDisplayName(p) : (p.name || 'Jogador');
@@ -1253,8 +1260,8 @@ window.activeTabletopRulers = window.activeTabletopRulers || {};
             playerId: p.id,
             playerName: pName,
             color: p.color || '#4fc3f7',
-            x: Math.round(x),
-            y: Math.round(y),
+            x: rx,
+            y: ry,
             visible
         });
     };

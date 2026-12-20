@@ -1106,14 +1106,17 @@ function resolvePendingApproval(requestId, decision, reason = '', resolvedBy = '
 
 function getOnlinePlayersList() {
     const now = Date.now();
-    // Deduplica abas repetidas do mesmo dispositivo (ex.: Host com 2 abas ou jogador com 2 abas),
-    // preservando todos os dispositivos/jogadores distintos e incluindo presença HTTP recente (<=25s).
+    // Deduplica abas repetidas do mesmo (dispositivo, conta), evitando colapsar jogadores distintos
+    // mesmo quando passam por túnel local ou compartilham o mesmo navegador.
     const dedup = new Map();
     const pushEntry = (c, priority) => {
         if (!c) return;
-        const key = c.isHost
-            ? 'host'
-            : (c.deviceId ? `dev:${c.deviceId}` : `cid:${c.clientId}`);
+        const isTrueHostGm = Boolean(c.isHost && (!c.playerId || c.playerId === 'gm-master' || c.role === 'gm'));
+        const key = isTrueHostGm
+            ? `host:${c.deviceId || 'local'}`
+            : (c.deviceId
+                ? `dev:${c.deviceId}:${c.playerId || ''}`
+                : `cid:${c.clientId}`);
         const prev = dedup.get(key);
         if (!prev || priority > prev._prio || (priority === prev._prio && (c.connectedAt || 0) >= (prev.connectedAt || 0))) {
             dedup.set(key, {
@@ -2601,7 +2604,23 @@ const server = http.createServer((req, res) => {
                 error: 'Sua entrada aguarda aprovação do Host na Sala de Espera.'
             });
         }
-        const getReqPlayerId = resolveRequesterPlayerId(req, parsedUrl, isHost, '', deviceId, parsedUrl.searchParams.get('clientId') || '');
+        const reqCid = String(parsedUrl.searchParams.get('clientId') || '').trim();
+        const getReqPlayerId = resolveRequesterPlayerId(req, parsedUrl, isHost, '', deviceId, reqCid);
+        if (reqCid && (getReqPlayerId || isHost)) {
+            const prevHttp = recentHttpPresence.get(reqCid);
+            recentHttpPresence.set(reqCid, {
+                clientId: reqCid,
+                deviceId: deviceId || reqCid,
+                isHost,
+                playerId: getReqPlayerId || (isHost ? 'gm-master' : ''),
+                playerName: parsedUrl.searchParams.get('playerName') || prevHttp?.playerName || (isHost ? 'Mestre (GM)' : 'Jogador'),
+                role: isHost ? (parsedUrl.searchParams.get('role') || 'gm') : 'player',
+                color: parsedUrl.searchParams.get('color') || prevHttp?.color || '#d8b467',
+                avatarEmoji: parsedUrl.searchParams.get('avatarEmoji') || prevHttp?.avatarEmoji || (isHost ? '👑' : '🛡️'),
+                connectedAt: prevHttp?.connectedAt || Date.now(),
+                lastSeenAt: Date.now()
+            });
+        }
         const getPayload = {
             ok: true,
             isHostClient: isHost,
@@ -3341,8 +3360,8 @@ const server = http.createServer((req, res) => {
                 if (!buf || buf.length < 16) {
                     return sendJson(res, 400, { ok: false, error: 'Arquivo PDF vazio ou inválido.' });
                 }
-                const sig = buf.subarray(0, 5).toString('latin1');
-                if (sig !== '%PDF-') {
+                const headStr = buf.subarray(0, Math.min(1024, buf.length)).toString('latin1');
+                if (!headStr.includes('%PDF-')) {
                     return sendJson(res, 400, { ok: false, error: 'O arquivo enviado não possui assinatura %PDF- válida.' });
                 }
 

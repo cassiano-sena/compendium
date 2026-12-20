@@ -5499,9 +5499,14 @@
             return t;
         }
 
-        async function tryDecompressPdfStream(uint8Slice) {
+        async function tryDecompressPdfStream(uint8Slice, streamHeader = '') {
             if (typeof DecompressionStream === 'undefined' || !uint8Slice || uint8Slice.length < 4) return '';
-            // Verifica cabeçalho zlib (0x78) para não travar em streams de fonte/imagem binária
+            // Pula streams binários de imagem/fonte (JPEG, PNG ou /Subtype /Image) para não travar a extração
+            if (streamHeader && (/\/Subtype\s*\/Image\b/i.test(streamHeader) || /\/DCTDecode\b|\/JPXDecode\b|\/CCITTFaxDecode\b/i.test(streamHeader))) {
+                return '';
+            }
+            if ((uint8Slice[0] === 0xFF && uint8Slice[1] === 0xD8) || (uint8Slice[0] === 0x89 && uint8Slice[1] === 0x50)) return '';
+            // Verifica cabeçalho zlib (0x78) para não travar em streams não-zlib
             if (uint8Slice[0] !== 0x78) return '';
             try {
                 const ds = new DecompressionStream('deflate');
@@ -5511,7 +5516,7 @@
                 const resp = new Response(ds.readable);
                 const ab = await Promise.race([
                     resp.arrayBuffer(),
-                    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 120))
+                    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 350))
                 ]);
                 return new TextDecoder('latin1').decode(new Uint8Array(ab));
             } catch (e) {
@@ -5520,20 +5525,20 @@
         }
 
         function extractTextOperatorsFromPdfChunk(chunkStr) {
-            if (!chunkStr || chunkStr.length > 450000) return '';
+            if (!chunkStr || chunkStr.length > 900000) return '';
             const pieces = [];
-            const tjRegex = /\(((?:\\.|[^\\)]){1,500})\)\s*(?:Tj|'|")/g;
+            const tjRegex = /\(((?:\\.|[^\\)]){1,600})\)\s*(?:Tj|'|")/g;
             let m;
             while ((m = tjRegex.exec(chunkStr)) !== null) {
                 const s = decodePdfStringToken('(' + m[1] + ')');
                 if (s) pieces.push(s);
             }
-            const hexTjRegex = /<([0-9A-Fa-f\s]{2,500})>\s*(?:Tj|'|")/g;
+            const hexTjRegex = /<([0-9A-Fa-f\s]{2,600})>\s*(?:Tj|'|")/g;
             while ((m = hexTjRegex.exec(chunkStr)) !== null) {
                 const s = decodePdfStringToken('<' + m[1] + '>');
                 if (s) pieces.push(s);
             }
-            const tjArrRegex = /\[([^\][]{1,1200})\]\s*TJ/g;
+            const tjArrRegex = /\[([^\][]{1,4000})\]\s*TJ/g;
             while ((m = tjArrRegex.exec(chunkStr)) !== null) {
                 const sub = m[1];
                 const tokenRe = /(\((?:\\.|[^\\)]){1,300}\)|<[0-9A-Fa-f\s]{2,300}>|-?\d+(?:\.\d+)?)/g;
@@ -5560,8 +5565,8 @@
             const rawStr = new TextDecoder('latin1').decode(bytes);
             const fields = {};
 
-            // 1. Extrai campos de formulário AcroForm (/T ... /V ...) removendo blocos stream..endstream antes
-            const dictOnlyStr = rawStr.replace(/stream\r?\n[\s\S]*?endstream/g, ' ');
+            // 1. Extrai campos de formulário AcroForm (/T ... /V ...) de objetos soltos e também de streams /ObjStm descomprimidos
+            const dictOnlyStr = rawStr.replace(/stream[ \t]*\r?\n[\s\S]*?endstream/g, ' ');
             const objBlocks = dictOnlyStr.split(/endobj/g);
             const addFieldPair = (rawT, rawV) => {
                 const key = decodePdfHexEscapes(decodePdfStringToken(rawT)).replace(/\u0000/g, '').trim();
@@ -5572,21 +5577,33 @@
                 }
             };
             const valPat = /(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|[+-]?\d+(?:\.\d+)?)/;
+            const scanAcroPairsInText = (textChunk) => {
+                if (!textChunk || !textChunk.includes('/T') || !textChunk.includes('/V')) return;
+                const dicts = textChunk.split(/<<|>>/);
+                for (const d of dicts) {
+                    if (!d.includes('/T') || !d.includes('/V')) continue;
+                    const tMatch = d.match(/\/T\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>)/);
+                    const vMatch = d.match(new RegExp('\\/V\\s*' + valPat.source));
+                    if (tMatch && vMatch) addFieldPair(tMatch[1], vMatch[1]);
+                }
+            };
             for (const block of objBlocks) {
                 if (!block.includes('/T') || !block.includes('/V')) continue;
                 const tMatch = block.match(/\/T\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>)/);
                 const vMatch = block.match(new RegExp('\\/V\\s*' + valPat.source));
                 if (tMatch && vMatch) {
                     addFieldPair(tMatch[1], vMatch[1]);
+                } else {
+                    scanAcroPairsInText(block);
                 }
             }
 
-            // 2. Sempre extrai texto de streams (FlateDecode ou texto puro) como complemento/fallback ao AcroForm
+            // 2. Sempre extrai texto e /ObjStm de streams (FlateDecode ou texto puro) em lotes
             const textLines = [];
-            const streamRegex = /stream\r?\n/g;
+            const streamRegex = /stream[ \t]*\r?\n|stream\r/g;
             let sm;
-            let streamCount = 0;
-            while ((sm = streamRegex.exec(rawStr)) !== null && streamCount < 120) {
+            const pendingStreams = [];
+            while ((sm = streamRegex.exec(rawStr)) !== null && pendingStreams.length < 180) {
                 const startOffset = sm.index + sm[0].length;
                 const endIdx = rawStr.indexOf('endstream', startOffset);
                 if (endIdx === -1) break;
@@ -5595,11 +5612,24 @@
                 if (rawStr[endOffset - 1] === '\r') endOffset--;
 
                 const sliceLen = endOffset - startOffset;
-                if (sliceLen > 0 && sliceLen < 400000) {
-                    streamCount++;
-                    const slice = bytes.subarray(startOffset, endOffset);
-                    const decompressed = await tryDecompressPdfStream(slice);
-                    const sourceChunk = decompressed || rawStr.slice(startOffset, endOffset);
+                if (sliceLen > 0 && sliceLen < 2000000) {
+                    const hdrStart = Math.max(0, sm.index - 240);
+                    const streamHeader = rawStr.slice(hdrStart, sm.index);
+                    if (/\/Subtype\s*\/Image\b/i.test(streamHeader)) continue;
+                    pendingStreams.push({ startOffset, endOffset, streamHeader });
+                }
+            }
+
+            const BATCH_SIZE = 12;
+            for (let i = 0; i < pendingStreams.length; i += BATCH_SIZE) {
+                const batch = pendingStreams.slice(i, i + BATCH_SIZE);
+                const decodedChunks = await Promise.all(batch.map(async (st) => {
+                    const slice = bytes.subarray(st.startOffset, st.endOffset);
+                    const decompressed = await tryDecompressPdfStream(slice, st.streamHeader);
+                    return decompressed || rawStr.slice(st.startOffset, st.endOffset);
+                }));
+                for (const sourceChunk of decodedChunks) {
+                    scanAcroPairsInText(sourceChunk);
                     const extracted = extractTextOperatorsFromPdfChunk(sourceChunk);
                     if (extracted.trim()) textLines.push(extracted.trim());
                 }
@@ -6189,8 +6219,13 @@
             let newChar = null;
             if (ext === 'pdf') {
                 showToast(`📄 Lendo campos AcroForm, texto e anexando PDF Viewer para "${fileName}"...`);
-                const arrayBuffer = await fileOrBlob.arrayBuffer();
-                const pdfData = await extractTextAndFieldsFromPdf(arrayBuffer);
+                let pdfData = { fields: {}, textLines: [], fullText: '' };
+                try {
+                    const arrayBuffer = await fileOrBlob.arrayBuffer();
+                    pdfData = await extractTextAndFieldsFromPdf(arrayBuffer);
+                } catch (pdfErr) {
+                    console.warn('Falha parcial ao extrair campos do PDF; anexando no Viewer:', pdfErr);
+                }
                 newChar = parseCharacterFromPdfData(pdfData, fileName);
                 const activeP = getActivePlayer();
                 if (!newChar.ownerId && activeP && !activeP.isUnauthenticated) {

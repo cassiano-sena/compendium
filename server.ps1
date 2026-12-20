@@ -698,7 +698,7 @@ function Test-RoomPasscode($Request, [string]$Passcode = "") {
 function Update-ActiveClientsCleanup {
     $Now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     foreach ($Key in @($ActiveClients.Keys)) {
-        if (($Now - $ActiveClients[$Key].lastSeen) -gt 20000) {
+        if (($Now - $ActiveClients[$Key].lastSeen) -gt 60000) {
             $ActiveClients.Remove($Key)
         }
     }

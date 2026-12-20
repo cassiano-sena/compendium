@@ -2708,7 +2708,6 @@ body.streamer-hide-secrets .nav-item[data-cat="session"]:hover {
     border: 1.5px solid #8a6c36;
     border-radius: 8px;
     box-shadow: 0 8px 22px rgba(0, 0, 0, 0.72);
-    backdrop-filter: blur(4px);
     overflow: hidden;
 }
 .tt-initiative-hud.is-collapsed {
@@ -2950,7 +2949,7 @@ body.streamer-hide-secrets .nav-item[data-cat="session"]:hover {
     border-radius: 8px;
     padding: 4px;
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.78);
-    backdrop-filter: blur(4px);
+    background: rgba(14, 15, 22, 0.92);
 }
 .tt-gmaps-btn {
     width: 34px;

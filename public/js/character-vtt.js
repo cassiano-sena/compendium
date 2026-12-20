@@ -2738,7 +2738,7 @@ function startDragTabletopToken(e, tokenId) {
         tokenEl.style.left = `${tok.x}px`;
         tokenEl.style.top = `${tok.y}px`;
         const now = Date.now();
-        if (movedAny && now - lastDeltaSent > 70 && typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
+        if (movedAny && now - lastDeltaSent > 140 && typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.broadcastTokenDelta) {
             lastDeltaSent = now;
             CompendioNetAdapter.broadcastTokenDelta('move', { id: tok.id, x: tok.x, y: tok.y });
         }
@@ -2842,16 +2842,28 @@ function renderRemoteCursorsLayer() {
 }
 
 function onTabletopViewportMouseMove(e) {
-    const world = clientToWorldCoords(e.clientX, e.clientY);
-    if (window.pendingTokenPlacement) {
-        updatePlacementGhostPosition(world);
-    }
-    if (window.tabletopToolMode === 'fog' && window.fogDrawShape === 'polygon' && Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
-        updateFogPolygonDraftPreview(world);
-    }
-    if (!window.tabletopCursorShareEnabled) return;
-    if (typeof CompendioNetAdapter === 'undefined' || !CompendioNetAdapter.sendCursorMove) return;
-    CompendioNetAdapter.sendCursorMove(world.x, world.y, true);
+    const hasGhost = Boolean(window.pendingTokenPlacement);
+    const hasFogPoly = Boolean(window.tabletopToolMode === 'fog' && window.fogDrawShape === 'polygon' && Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0);
+    const shareCursor = Boolean(window.tabletopCursorShareEnabled && typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.sendCursorMove);
+    if (!hasGhost && !hasFogPoly && !shareCursor) return;
+
+    window._ttLastPointerClient = { x: e.clientX, y: e.clientY };
+    if (window._ttPointerRaf) return;
+    window._ttPointerRaf = requestAnimationFrame(() => {
+        window._ttPointerRaf = 0;
+        const pt = window._ttLastPointerClient;
+        if (!pt) return;
+        const world = clientToWorldCoords(pt.x, pt.y);
+        if (window.pendingTokenPlacement) {
+            updatePlacementGhostPosition(world);
+        }
+        if (window.tabletopToolMode === 'fog' && window.fogDrawShape === 'polygon' && Array.isArray(window.fogPolygonDraft) && window.fogPolygonDraft.length > 0) {
+            updateFogPolygonDraftPreview(world);
+        }
+        if (window.tabletopCursorShareEnabled && typeof CompendioNetAdapter !== 'undefined' && CompendioNetAdapter.sendCursorMove) {
+            CompendioNetAdapter.sendCursorMove(world.x, world.y, true);
+        }
+    });
 }
 
 function onTabletopViewportMouseLeave() {
@@ -6253,7 +6265,7 @@ function renderTabletopModule() {
     const { w: stageW, h: stageH } = getTabletopStageDimensions();
     const mapCrispCls = resolvedMapBg ? resolveMapCrispCssClass(resolvedMapBg) : '';
     const stageMapImgHtml = resolvedMapBg
-        ? `<img id="tt-stage-map-img" class="tt-stage-map-img ${mapCrispCls}" src="${escapeHtmlText(resolvedMapBg)}" alt="" decoding="sync" draggable="false">`
+        ? `<img id="tt-stage-map-img" class="tt-stage-map-img ${mapCrispCls}" src="${escapeHtmlText(resolvedMapBg)}" alt="" decoding="async" draggable="false">`
         : '';
 
     const aoeHtml = (tabletopState.aoeTemplates || []).map(a => buildSingleShapeWrapperHtml(a, gmMetrics.gx)).join('');
